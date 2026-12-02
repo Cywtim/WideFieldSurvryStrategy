@@ -1,0 +1,4 @@
+project,exposure_id,observed_at,program,target_id,band,seconds,quality
+Southern-i-demo,001,2026-12-02T02:00:00Z,Monitoring,A,i,40,accepted
+Southern-i-demo,001,2026-12-02T02:00:00Z,Monitoring,A,i,40,accepted
+Southern-i-demo,002,2026-12-02T02:03:00Z,Monitoring,B,i,40,rejected

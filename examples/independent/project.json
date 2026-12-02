@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "project": "Southern-i-demo",
+  "revision": "1",
+  "facility": "Example-South",
+  "instrument_id": "Camera-I",
+  "timezone": "America/Santiago",
+  "night_boundary_hour": 12,
+  "site": {
+    "latitude_deg": -30.0,
+    "longitude_deg": -70.0,
+    "elevation_m": 2000
+  },
+  "instrument": {
+    "readout_seconds": 8,
+    "filter_change_seconds": 40,
+    "slew_seconds": 15,
+    "min_altitude_deg": 28,
+    "max_sun_altitude_deg": -16,
+    "min_moon_separation_deg": 25
+  },
+  "targets": "targets.csv",
+  "exposures": "exposures.csv",
+  "complete_nights": [
+    "2026-12-01",
+    "2026-12-02",
+    "2026-12-03",
+    "2026-12-04",
+    "2026-12-05",
+    "2026-12-06",
+    "2026-12-07"
+  ],
+  "programs": {
+    "Monitoring": {
+      "kind": "monitoring",
+      "bands": [
+        "i"
+      ],
+      "cadence_nights": [
+        7,
+        7
+      ],
+      "freshness_nights": null,
+      "exposures_per_band": 1,
+      "visit_rule": "any",
+      "exposure_seconds": 40,
+      "priority": 1
+    }
+  }
+}

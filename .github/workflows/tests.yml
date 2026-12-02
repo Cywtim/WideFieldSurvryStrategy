@@ -1,0 +1,28 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  survey:
+    runs-on: ubuntu-latest
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install survey scripts and science dependencies
+        run: python -m pip install '.[full]'
+      - name: Check the installed command and DSH skill path
+        working-directory: ${{ runner.temp }}
+        run: |
+          survey-strategy --profile "$GITHUB_WORKSPACE/examples/independent/project.json" validate
+          test -s "$GITHUB_WORKSPACE/.dsh/skills/survey-strategy/SKILL.md"
+      - name: Run regression tests
+        run: python -m unittest discover -s tests -v

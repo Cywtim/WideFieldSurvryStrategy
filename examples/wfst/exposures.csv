@@ -1,0 +1,9 @@
+exposure_id,observed_at,program,target_id,band,seconds,quality,source_object,ra_deg,dec_deg,source_path,project,grid,grid_version
+SCI261201_19_43_13,2026-12-01T11:43:13+00:00,WF,1737,r,30.0,accepted,WF1737sci,17.27999925625,23.7566661833333,examples/wfst/night_excerpt.csv,WFST-demo,wide,DW4-sample-v1
+SCI261201_19_47_34,2026-12-01T11:47:34+00:00,WF,854,r,30.0,accepted,WF854sci-2,19.8185558619583,44.5388883511833,examples/wfst/night_excerpt.csv,WFST-demo,wide,DW4-sample-v1
+SCI261201_19_52_52,2026-12-01T11:52:52+00:00,EX,NEP-4,r,60.0,accepted,NEP-4,266.882833406792,64.8543665160361,examples/wfst/night_excerpt.csv,WFST-demo,,
+SCI261201_20_00_18,2026-12-01T12:00:18+00:00,WF,1850,r,30.0,accepted,WF1850sci,343.699186587625,23.7566666409417,examples/wfst/night_excerpt.csv,WFST-demo,wide,DW4-sample-v1
+SCI261201_20_02_41,2026-12-01T12:02:41+00:00,DH,a36-1-01,r,75.0,rejected,DHugr_a36-1-01,342.749116666667,-0.101111111111111,examples/wfst/night_excerpt.csv,WFST-demo,deep,DH-corrected-sample-v1
+SCI261201_21_30_16,2026-12-01T13:30:16+00:00,DH,a36-1-01,g,75.0,accepted,DHugr_a36-1-01,342.749116666667,-0.101111111111111,examples/wfst/night_excerpt.csv,WFST-demo,deep,DH-corrected-sample-v1
+SCI261201_22_18_01,2026-12-01T14:18:01+00:00,WF,1850,u,30.0,rejected,WF1850sci,343.699186587625,23.7566666409417,examples/wfst/night_excerpt.csv,WFST-demo,wide,DW4-sample-v1
+SCI261201_22_19_45,2026-12-01T14:19:45+00:00,DH,a36-1-01,u,75.0,rejected,DHugr_a36-1-01,342.749116666667,-0.101111111111111,examples/wfst/night_excerpt.csv,WFST-demo,deep,DH-corrected-sample-v1

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=66", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wide-field-survey-strategy"
+description = "Observation history, sky maps and nightly scheduling for imaging surveys."
+readme = "README.md"
+requires-python = ">=3.9"
+dynamic = ["version", "optional-dependencies"]
+
+[project.scripts]
+survey-strategy = "wfst_strategy.__main__:main"
+
+[tool.setuptools]
+packages = ["wfst_strategy"]
+
+[tool.setuptools.package-data]
+wfst_strategy = ["assets/wfst_plan_map.npz"]
+
+[tool.setuptools.dynamic]
+version = {attr = "wfst_strategy.__version__"}
+
+[tool.setuptools.dynamic.optional-dependencies]
+full = {file = ["requirements.txt"]}

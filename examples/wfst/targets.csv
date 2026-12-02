@@ -1,0 +1,7 @@
+program,target_id,field_id,ra_deg,dec_deg,log_name
+WF,1737,1737,,,
+WF,854,854,,,
+WF,1850,1850,,,
+DH,a36-1-01,3045,,,DHugr_a36-1-01
+EX,NEP-4,,266.8828334,64.8543665,NEP-4
+EX,M31-01,,7.4226808,44.5388885,

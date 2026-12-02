@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "project": "WFST-demo",
+  "revision": "demo-1",
+  "facility": "Lenghu",
+  "instrument_id": "WFST",
+  "timezone": "Asia/Shanghai",
+  "night_boundary_hour": 12,
+  "daily_plot_reference": "builtin:wfst",
+  "targets": "targets.csv",
+  "exposures": "exposures.csv",
+  "complete_nights": [],
+  "site": {
+    "latitude_deg": 38.60638,
+    "longitude_deg": 93.8972,
+    "elevation_m": 4163
+  },
+  "instrument": {
+    "readout_seconds": 8,
+    "filter_change_seconds": 40,
+    "slew_seconds": 15,
+    "min_altitude_deg": 28,
+    "max_sun_altitude_deg": -16,
+    "min_moon_separation_deg": 25
+  },
+  "grids": {
+    "wide": {
+      "version": "DW4-sample-v1",
+      "catalog": "grid.csv",
+      "groups": "groups.csv",
+      "group_version": "DW4-subset"
+    },
+    "deep": {
+      "version": "DH-corrected-sample-v1",
+      "catalog": "deep_grid.csv"
+    }
+  },
+  "programs": {
+    "WF": {
+      "kind": "wide",
+      "bands": [
+        "u",
+        "g",
+        "r"
+      ],
+      "cadence_nights": [
+        3,
+        4
+      ],
+      "freshness_nights": 4,
+      "exposures_per_band": 1,
+      "visit_rule": "any",
+      "exposure_seconds": 30,
+      "priority": 10,
+      "grid": "wide"
+    },
+    "DH": {
+      "kind": "deep",
+      "bands": [
+        "u",
+        "g",
+        "r"
+      ],
+      "cadence_nights": [
+        1,
+        2
+      ],
+      "freshness_nights": null,
+      "exposures_per_band": 1,
+      "visit_rule": "sequence",
+      "exposure_seconds": 90,
+      "priority": 20,
+      "grid": "deep"
+    },
+    "EX": {
+      "kind": "recurring",
+      "bands": [
+        "r"
+      ],
+      "cadence_nights": [
+        5,
+        7
+      ],
+      "freshness_nights": null,
+      "exposures_per_band": 1,
+      "visit_rule": "sequence",
+      "exposure_seconds": 60,
+      "priority": 15
+    },
+    "temp": {
+      "kind": "temp",
+      "bands": [
+        "r"
+      ],
+      "cadence_nights": null,
+      "freshness_nights": null,
+      "exposures_per_band": 1,
+      "visit_rule": "sequence",
+      "exposure_seconds": 60,
+      "priority": 30
+    }
+  }
+}
