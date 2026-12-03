@@ -2,6 +2,7 @@
 import csv
 import json
 import math
+import re
 from importlib import resources
 from datetime import date, datetime
 from pathlib import Path
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 
 BUILTIN_WFST_REFERENCE = "builtin:wfst"
+LENGHU_SITE = {"longitude_deg": 93.8972, "latitude_deg": 38.60638, "elevation_m": 4163.0}
 
 
 def daily_plot_reference(profile):
@@ -30,6 +32,29 @@ def instant(value):
     return result
 
 
+def nightly_filename_rule(profile):
+    """Return the telescope's optional full-filename matcher and its calendar format."""
+    pattern = profile.get("nightly_log_filename_pattern")
+    fmt = profile.get("nightly_log_date_format", "%y%m%d")
+    if pattern is None and "nightly_log_date_format" not in profile:
+        return None
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("Set nightly_log_filename_pattern with a named 'night' group")
+    try:
+        matcher = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid nightly_log_filename_pattern: {exc}") from exc
+    if "night" not in matcher.groupindex:
+        raise ValueError("nightly_log_filename_pattern needs a named 'night' group")
+    sample = date(2024, 2, 29)
+    try:
+        if datetime.strptime(sample.strftime(fmt), fmt).date() == sample:
+            return matcher, fmt
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("nightly_log_date_format must describe a full calendar date")
+
+
 def table(path, required):
     with Path(path).open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
@@ -45,6 +70,18 @@ def numeric(value, label, low, high, *, integer=False):
     if not math.isfinite(n) or not low <= n <= high or (integer and not n.is_integer()):
         raise ValueError(f"Invalid {label}: {value}")
     return int(n) if integer else n
+
+
+def telescope_site(profile):
+    """Use the telescope's complete site, falling back to Lenghu when none is supplied."""
+    site = profile.get("site")
+    if site is None or site == {}:
+        return LENGHU_SITE.copy()
+    if not isinstance(site, dict) or any(site.get(key) is None for key in LENGHU_SITE):
+        raise ValueError("site requires latitude_deg, longitude_deg and elevation_m together")
+    return {name: numeric(site[name], f"site.{name}", low, high)
+            for name, low, high in (("latitude_deg", -90, 90), ("longitude_deg", -360, 360),
+                                    ("elevation_m", -1000, 10000))}
 
 
 def coords(ra, dec):
@@ -71,7 +108,10 @@ def load(path):
         if not isinstance(profile[key], str) or not profile[key].strip():
             raise ValueError(f"Missing {key}")
     ZoneInfo(profile["timezone"])
+    nightly_filename_rule(profile)
     profile["night_boundary_hour"] = numeric(profile.get("night_boundary_hour", 12), "night boundary hour", 0, 23, integer=True)
+    if "night_sun_altitude_deg" in profile:
+        profile["night_sun_altitude_deg"] = numeric(profile["night_sun_altitude_deg"], "night_sun_altitude_deg", -90, 90)
     for night in profile.get("complete_nights", []):
         date.fromisoformat(night)
     if not profile["programs"]:

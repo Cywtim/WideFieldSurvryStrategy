@@ -38,8 +38,8 @@ class PlotDraftCliTests(unittest.TestCase):
         )
 
     def test_redraws_without_modifying_nightly_products(self):
-        obs = self.profile.parent / "obs"
-        obs.mkdir(exist_ok=True)
+        obs = self.profile.parent / "obs" / "261208"
+        obs.mkdir(parents=True)
         csv = obs / "261208_daily_update.csv"
         csv.write_bytes(b"original observing list")
         result = self.invoke()

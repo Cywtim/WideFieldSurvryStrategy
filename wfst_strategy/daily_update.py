@@ -11,8 +11,10 @@ from .plot_daily_plan import render_daily_plan
 
 
 def daily_paths(root: Path, night: date):
-    stem = night.strftime("%y%m%d_daily_update")
-    return root / "obs" / f"{stem}.csv", root / "obs" / f"{stem}.png"
+    night_id = night.strftime("%y%m%d")
+    directory = root / "obs" / night_id
+    stem = f"{night_id}_daily_update"
+    return directory / f"{stem}.csv", directory / f"{stem}.png"
 
 
 def write_daily_pair(paths, draft, profile, targets):
@@ -29,6 +31,8 @@ def write_daily_pair(paths, draft, profile, targets):
         fd = os.open(directory, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            if any(directory.glob("*_update_[0-9]*.csv")):
+                raise ValueError(f"{directory} contains period CSVs. Publish the complete period schedule together.")
             for path in paths:
                 if path.is_symlink() or (path.exists() and not path.is_file()):
                     raise ValueError(f"Expected a regular file at {path}")

@@ -8,10 +8,11 @@ Use these entry points when a request involves dates, positions, visibility, or 
 |---|---|
 | Which coordinates belong to this target? | `config.load(path)` returns `(profile, targets)`. It resolves catalog and group paths relative to the profile, joins a grid field to its target, and supplies nominal ICRS `ra_deg,dec_deg`. Identify a target by `(program, target_id)`. [Profile loader](../../../wfst_strategy/config.py) |
 | Which night contains this timestamp? | `config.instant(value)` parses an ISO timestamp with a UTC offset or `Z`. `history.observing_night(stamp, zone, boundary)` converts it to the site's IANA time zone and returns the preceding date if the local hour is before the boundary. With a noon boundary, 02:15 on December 3 belongs to December 2. This date drives both cadence and the nightly filenames. [Night assignment](../../../wfst_strategy/history.py) |
+| What are tonight's start and end times? | Call `planner.allocation_window(profile, night=evening_date)` with a Python `date`, or omit `night` for tonight. It returns the observing-night date and two UTC datetimes without writing a draft. Use `astimezone(ZoneInfo(profile["timezone"]))` to report each boundary at the site. [Allocation window](../../../wfst_strategy/planner.py) |
 | Where will the telescope point? | `dither.commanded_position(target)` takes the nominal ICRS position in degrees and spherical east/north offsets in arcseconds. It returns an Astropy `SkyCoord`. Use its commanded RA/Dec for the nightly plot, exposure CSV, and visibility checks. [Dither](../../../wfst_strategy/dither.py) |
 | When is that position observable? | `location.feasible_windows(site, limits, start, end, positions)` takes UTC datetimes and a dictionary of commanded positions keyed by target. It returns a list of UTC intervals per key. Both endpoints of a sampled interval must pass the target-altitude, Sun-altitude, and enabled Moon-separation limits. Samples are at most 60 seconds apart. Site longitude and latitude are in degrees, elevation in meters, and angular limits in degrees. [Visibility](../../../wfst_strategy/location.py) |
 | How is Moon separation calculated? | `moon.horizontal_moon(times, frame)` returns the topocentric Moon in the same Astropy `AltAz` frame as the target. The visibility code uses geometric altitude and the built-in ephemeris. A minimum separation of zero disables the lunar check. [Moon](../../../wfst_strategy/moon.py) |
-| Where do the CSV columns and filenames come from? | `daily_csv.write_daily_csv(path, draft, profile, targets)` writes the legacy column order, including the UTC Julian date and geometric altitude at each exposure start. `daily_update.daily_paths(root, night)` builds both paths. Use `plan` to publish the matched CSV and PNG together. [CSV writer](../../../wfst_strategy/daily_csv.py) · [Pair writer](../../../wfst_strategy/daily_update.py) · [Column definitions](../../../docs/operations.md#draft-a-nightly-schedule) |
+| Where do the CSV columns and filenames come from? | `daily_csv.write_daily_csv(path, draft, profile, targets)` writes the legacy column order, including the UTC Julian date and geometric altitude at each exposure start. `daily_update.daily_paths(root, night)` builds both paths in the profile’s `obs/YYMMDD/` directory. Use `plan` to publish the matched CSV and PNG together. [CSV writer](../../../wfst_strategy/daily_csv.py) · [Pair writer](../../../wfst_strategy/daily_update.py) · [Column definitions](../../../docs/operations.md#draft-a-nightly-schedule) |
 
 For a quick coordinate and night check, run this from the strategy repository root.
 
@@ -27,13 +28,46 @@ night = history.observing_night(stamp, ZoneInfo(profile["timezone"]), profile.ge
 print(night, pointing.ra.deg, pointing.dec.deg)
 ```
 
+## WFST science periods
+
+Install the Strategy package with `python -m pip install '.[full]'` and select the operational Data profile. The native WFST engine reads the profile's grid, group histories, recurring-target catalog and science recipe. Both repositories can be installed in arbitrary directories. The selected profile resolves its own input paths.
+
+```sh
+profile=/path/to/wfst/project.json
+survey-strategy --profile "$profile" plan-night --night 2026-12-03 \
+  --wf-bands u r --dh-bands u g r --output-dir /path/to/new/trial
+```
+
+Use the local evening date. The telescope's site and solar threshold supply dusk and dawn. Add `--start` or `--end` with an explicit offset for a shorter allocation. Each science period starts from the time and filter left by the preceding period. The engine uses WF coverage by group and band, the DH group and dither history, and the configured recurring EX pointings. M31's odd-day offsets use the selected evening date.
+
+Use `--recipe night.json` for one-night overrides. For example, `{"recurring_programs":["EX.NEP"],"excluded_dh_groups":[48,49]}` enables the NEP recipe and selects which DH groups to skip. Edit the profile's native recipe to change the defaults for subsequent nights. A new group version requires the corresponding native geometry and historical group coverage. Native group IDs run consecutively from zero, with the DH block following the WF groups. For instance, 96 WF groups require matching 96-group memberships, centers, start fields and band histories. The native WF repeat score uses the previous four calendar nights, with an added penalty for yesterday. Weather, filters and visibility affect the actual interval between visits. Generic surveys use the versioned field catalog, group table and configured revisit window with `plan`.
+
+Use `--temp ID` for an active registered request, or `--spec requests.json` for requests with explicit coordinates, filters and exposures. The temp planner evaluates the boundaries before and after WF and DH periods. If an observable request cannot fit, the engine estimates the time needed at the best boundaries, regenerates the science periods with those gaps, and checks the resulting schedule. It adopts the regenerated schedule when it satisfies additional requests while preserving the previously placed requests. Compare its science counts with `science_without_temp_reserve` in the report. The trial's `comparison.json` records placements, unplaced requests and science timing changes.
+
+Omit `--output-dir` to publish a new `obs/YYMMDD/`. Existing nights can be regenerated into a new trial directory. Each bundle contains an ordered `index.csv`, a CSV and PNG per period, the merged commands and sky map, the effective recipe metadata, and a rotation snapshot. The merged CSV uses corrected DH names and positions. Inspect `night-plan.json` for recurring visits and dithered WF pointings omitted by the shutter altitude limits. Members of an EX group share a band visit. `comparison.json` lists exposures outside the visibility limits. Resolve any flagged exposures in a trial before official publication. Subsequent nights read rotation snapshots from earlier official directories with the matching grid version. Actual observing history comes from the delivered night logs.
+
+### Import an existing period list
+
+The standalone publisher can import a previously completed run. Supply the merged CSV and the exact numbered CSVs used in that run. For example, this command archives two periods and renders a sky map from the merged positions.
+
+```sh
+run_dir=/path/to/completed-run
+python -m wfst_strategy.publish_periods --profile /path/to/wfst/project.json \
+  --night 2026-12-03 --csv "$run_dir/261203_daily_update.csv" \
+  --period-csv "$run_dir/obs_seq2layer_261203_update_0.csv" \
+               "$run_dir/obs_seq2layer_261203_update_1.csv"
+```
+
+With no `--night`, the publisher derives the local observing night from the exposure times and the active profile. If you already have the full-night map rendered from the final CSV, supply it with `--png`. To include native period maps, pass one PNG for each period with `--period-png`. The destination is `obs/261203/` beside the selected profile. The full-night files are `261203_daily_update.csv` and `261203_daily_update.png`, with the numbered period files and their ordered `index.csv` in the same directory. An existing publication with different files requires an explicit `--replace` to publish the revision. Older nights may have only the full-night pair. Keep trial runs under their own run directories until the intended schedule is selected.
+
 ## Choose an input tool
 
 | Input or task | Command and result |
 |---|---|
 | A new telescope, survey recipe, grid, or group count | From the selected data checkout's root, run `python gen/create_project.py --spec requirements.json --dry-run`. For creation, use `--output <new-or-empty-directory>`. The data repository's `gen/README.md` describes the requirements, column mappings, and generated profile. |
+| A nightly source file for an existing telescope | Run `logs update <file>` with the target profile. WFST accepts `WFST_YYMMDD.xlsx`, `WFST_YYMMDD.csv`, or `WFST_YYMMDD.txt` with its observing-log columns. A different telescope can select its own file pattern, date format and reader. The update archives the source and refreshes the exposure ledger used by `report`, `map`, and `plan`. [Nightly updates and adapter interface](../../../docs/operations.md#update-observing-history) |
 | A CSV with the team's own columns or quality flags | Run `python -m wfst_strategy.import_csv --input raw.csv --spec mapping.json --output normalized.csv`. The mapping names the source columns and translates quality flags. Point the profile to the normalized CSV or pass it to `report --exposures`. |
-| A WFST nightly CSV with unambiguous names | Run `python -m wfst_strategy.import_wfst` with `--input`, `--profile`, `--id-timezone`, `--min-sources`, and `--output`. Choose the quality cuts and the time zone encoded in the exposure IDs for the input night. For the full WFST archive, use the data repository's `wfst/tools/rebuild_logs.py --output-dir <new-directory>` from `wfst/`. That importer also uses positions to distinguish repeated M31 names and writes per-night audit totals. |
+| A standalone conversion of a WFST CSV excerpt with unambiguous names | Run `python -m wfst_strategy.import_wfst` with `--input`, `--profile`, `--id-timezone`, `--min-sources`, and `--output`. Choose the quality cuts and the time zone encoded in the exposure IDs for the input night. For the full WFST archive, use the data repository's `wfst/tools/rebuild_logs.py --output-dir <new-directory>` from `wfst/`. That importer also uses positions to distinguish repeated M31 names and writes per-night audit totals. |
 | Legacy WFST grid and group NumPy files | Run `python -m wfst_strategy.import_grid` with `--grid`, `--groups`, `--group-ids`, `--program`, and `--output-dir`. It reads the original positions in radians and writes `catalog.csv` in degrees, `groups.csv`, and `targets.csv`. Use the trusted group archive for this pickle-based import. |
 
 After changing inputs, run `validate`, then compare `report` for a known local night against its source log. Changing from 48 to 96 groups preserves past counts when field IDs and pointing centers stay the same. A change in field geometry requires checking exposure assignments. [Import commands and worked examples](../../../docs/operations.md#import-existing-files)

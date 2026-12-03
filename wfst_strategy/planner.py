@@ -1,19 +1,45 @@
 """Build a single-night greedy imaging draft against a frozen exposure history."""
 
 from dataclasses import dataclass
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from .config import instant, numeric
+from .config import instant, numeric, telescope_site
 from .dither import commanded_position
 from .history import observing_night
-from .location import feasible_windows
+from .location import feasible_windows, solar_window
 
 
 def _utc(stamp):
     if stamp.utcoffset() is None:
         raise ValueError("planning timestamps require a timezone offset")
     return stamp.astimezone(timezone.utc)
+
+
+def allocation_window(profile, start=None, end=None, night=None):
+    """Resolve the observing-night date and UTC allocation, preserving explicit endpoints."""
+    zone = ZoneInfo(profile["timezone"])
+    boundary = profile.get("night_boundary_hour", 12)
+    if start is not None:
+        start = _utc(start)
+    if end is not None:
+        end = _utc(end)
+    first = observing_night(start, zone, boundary) if start else None
+    last = observing_night(end - timedelta(microseconds=1), zone, boundary) if end else None
+    night = night or first or last or datetime.now(zone).date()
+    if any(label != night for label in (first, last) if label is not None):
+        raise ValueError("allocation must be within one local observing night matching --night")
+
+    if start is None or end is None:
+        hour = time(hour=boundary)
+        lower = datetime.combine(night, hour, zone).astimezone(timezone.utc)
+        upper = datetime.combine(night + timedelta(days=1), hour, zone).astimezone(timezone.utc)
+        altitude = profile.get("night_sun_altitude_deg", -19.0)
+        dusk, dawn = solar_window(telescope_site(profile), lower, upper, altitude)
+        start, end = start or dusk, end or dawn
+    if end <= start:
+        raise ValueError("allocation must end after its start within the selected observing night")
+    return night, start, end
 
 
 def _window_edge(target, name, default):
@@ -102,7 +128,7 @@ def _slot(job, intervals, cursor, last_key, last_filter, inst):
     return None
 
 
-def plan(profile, targets, history, start, end, available_bands=None):
+def plan(profile, targets, history, start=None, end=None, available_bands=None, *, night=None):
     """Plan one allocation within one observing night. Times are offset-aware.
 
     Exposure history ends on the preceding observing night. Groups are labels.
@@ -110,12 +136,7 @@ def plan(profile, targets, history, start, end, available_bands=None):
     sequence must fit in full. Individual stale bands may be scheduled for
     any-band visits. Visibility is sampled at 60 s, including allocation ends.
     """
-    start, end = _utc(start), _utc(end)
-    zone = ZoneInfo(profile["timezone"])
-    boundary = profile.get("night_boundary_hour", 12)
-    night = observing_night(start, zone, boundary)
-    if end <= start or observing_night(end - timedelta(microseconds=1), zone, boundary) != night:
-        raise ValueError("allocation must be positive and within one local observing night")
+    night, start, end = allocation_window(profile, start, end, night)
     if history["project"] != profile["project"] or history["revision"] != profile["revision"]:
         raise ValueError("history and profile refer to different projects or revisions")
     if _day(history["as_of"]) != night - timedelta(days=1):
@@ -127,10 +148,7 @@ def plan(profile, targets, history, start, end, available_bands=None):
               "max_sun_altitude_deg": (-90, 90), "min_moon_separation_deg": (0, 180)}
     for name, bounds in ranges.items():
         instrument[name] = numeric(instrument[name], name, *bounds)
-    site = dict(profile["site"])
-    for name, bounds in (("latitude_deg", (-90, 90)), ("longitude_deg", (-360, 360)),
-                         ("elevation_m", (-1000, 10000))):
-        site[name] = numeric(site[name], name, *bounds)
+    site = telescope_site(profile)
     indexed = {(t["program"], str(t["target_id"])): t for t in targets}
     rows = {(r["program"], str(r["target_id"])): r for r in history["rows"]}
     supported = {b for p in profile["programs"].values() for b in p["bands"]}
@@ -232,6 +250,7 @@ def plan(profile, targets, history, start, end, available_bands=None):
                       r.get("last_visit_confirmed_latest") is False for r in rows.values())
     return {
         "status": "draft", "project": profile["project"], "revision": profile["revision"],
+        "site": site, "site_source": "profile" if profile.get("site") else "default_lenghu",
         "night": night.isoformat(), "history_as_of": history["as_of"],
         "incomplete_history": provisional, "visibility_sampling_seconds": 60,
         "start_utc": start.isoformat(), "end_utc": end.isoformat(),

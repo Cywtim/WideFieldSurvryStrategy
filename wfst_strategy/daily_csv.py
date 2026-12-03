@@ -5,11 +5,12 @@ from pathlib import Path
 from urllib.parse import quote
 
 import astropy.units as u
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.coordinates import AltAz, SkyCoord
 from astropy.time import Time
 from astropy.utils import iers
 
-from .config import instant
+from .config import instant, telescope_site
+from .location import earth_location
 
 
 def _object_name(target, instrument_id):
@@ -42,10 +43,7 @@ def write_daily_csv(path: Path, draft: dict, profile: dict, targets: list) -> No
                  for t in targets}
         positions = SkyCoord([row["commanded_ra_deg"] for row in rows],
                              [row["commanded_dec_deg"] for row in rows], unit=u.deg, frame="icrs")
-        site = profile["site"]
-        location = EarthLocation.from_geodetic(site["longitude_deg"] * u.deg,
-                                               site["latitude_deg"] * u.deg,
-                                               site["elevation_m"] * u.m)
+        location = earth_location(telescope_site(profile))
         with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
             times = Time([instant(row["start_utc"]) for row in rows], scale="utc")
             frame = AltAz(obstime=times, location=location, pressure=0 * u.hPa)

@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 
-from .config import check_recipe, check_window, coords
+from .config import check_recipe, check_window, coords, numeric
 
 
 def database(profile):
@@ -76,6 +76,19 @@ def change(profile, catalog, args):
                 value = getattr(args, opt)
                 if value is not None:
                     spec[field] = value
+            for field, lower, upper in (("min_altitude_deg", -90, 90), ("max_altitude_deg", -90, 90),
+                                      ("max_gap_seconds", 0, 86400)):
+                value = getattr(args, field, None)
+                if value is not None:
+                    spec[field] = numeric(value, field, lower, upper)
+            if spec.get("min_altitude_deg", -90) > spec.get("max_altitude_deg", 90):
+                raise ValueError("Minimum altitude exceeds maximum altitude")
+            for field in ("ordered", "allow_split"):
+                value = getattr(args, field, None)
+                if value is not None:
+                    spec[field] = value
+            if getattr(args, "clear_max_gap", False):
+                spec.pop("max_gap_seconds", None)
             check_recipe(dict(profile["programs"][name], **spec))
             target["recipe"] = spec
         revision = old["revision"] if old else 0

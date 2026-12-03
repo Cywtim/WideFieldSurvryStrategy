@@ -17,7 +17,7 @@ Each panel shows one program at its catalog centers. Color gives the number of d
 
 ## Nightly plan
 
-A new `plan` uses the requested allocation and active profile. It writes `obs/YYMMDD_daily_update.csv` and `obs/YYMMDD_daily_update.png` beside that profile. Use `--output output/draft.json` to retain the detailed draft. The map and CSV use the same commanded coordinates, including dither. The date follows the local observing-night boundary. Rerunning the planner for that night replaces both files.
+A new `plan` uses the requested allocation and active profile. It writes `obs/YYMMDD/YYMMDD_daily_update.csv` and `obs/YYMMDD/YYMMDD_daily_update.png` beside that profile. Use `--output output/draft.json` to retain the detailed draft. The map and CSV use the same commanded coordinates, including dither. The date follows the local observing-night boundary. A rerun updates an existing generic draft for that night. For a WFST period schedule generated with `plan-night`, use the sky map rendered from the final commanded coordinates. [WFST period workflow](utilities.md#wfst-science-periods)
 
 | Active profile | What the nightly PNG shows |
 |---|---|

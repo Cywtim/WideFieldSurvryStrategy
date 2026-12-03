@@ -30,6 +30,37 @@ The duplicate exposure for A counts once. B's rejected exposure contributes zero
 4. The normalized exposure CSV requires `exposure_id,observed_at,program,target_id,band,seconds,quality`. Timestamps must include a UTC offset. Valid quality values are `accepted`, `rejected`, and `pending`. Include `project,grid,grid_version` when available. The importer reports any conflict between these values and the profile. Each input file covers one facility, camera, and project. For multiple nights, provide a CSV covering the required history with a single header row. The software deduplicates exposures by ID and reports line numbers for conflicting records. List only local observing nights with confirmed complete logs in `complete_nights`. This may include a night confirmed to have had zero exposures. Missing history or pending quality decisions make the reported counts lower bounds.
 5. Set `exposures`, `targets`, and any grid paths in your profile. Run `validate`, then run `report` for a night with known results. Outputs record the profile and grid revisions, the exposure source, and request revisions. Retain the matching profile, logs, and request snapshot to reproduce past results.
 
+### Update observing history
+
+Supply the original observing file and the telescope profile. Run this example from the WFST data repository root.
+
+```sh
+python -m wfst_strategy --profile wfst/project.json logs update /path/to/WFST_261202.xlsx
+python -m wfst_strategy --profile wfst/project.json report --since 2026-12-02 --as-of 2026-12-02
+```
+
+The full WFST profile accepts `WFST_261202.xlsx`, `WFST_261202.csv`, or `WFST_261202.txt` for the local observing night of December 2. Supply one of these files in its original format. The adapter checks the local observing night against exposure times, including observations taken after midnight. Inspect the matched, accepted, rejected, pending and skipped counts. Repeating the import counts each exposure once. To correct an archived file or switch the authoritative format for that night, supply the revised source with `--replace`. The nightly audit identifies the selected source.
+
+#### Configure an observatory's log reader
+
+Set the following keys in the telescope's `project.json`. The full WFST data profile uses these settings.
+
+```json
+{
+  "nightly_log_adapter": "tools/rebuild_logs.py",
+  "nightly_log_filename_pattern": "^WFST_(?P<night>[0-9]{6})\\.(?:xlsx|csv|txt)$",
+  "nightly_log_date_format": "%y%m%d"
+}
+```
+
+The engine applies a case-insensitive Python `re.fullmatch` to the filename, including its extension. The named group `night` captures the local observing date. The engine parses this group with Python `strptime` using `nightly_log_date_format` (default `%y%m%d`) and checks it against the night returned by the adapter. A profile with both filename settings omitted can derive its night entirely from the adapter. For example, a team receiving `ChileCam_2026-12-02.txt` could use `"nightly_log_filename_pattern": "ChileCam_(?P<night>[0-9]{4}-[0-9]{2}-[0-9]{2})[.]txt"` and `"nightly_log_date_format": "%Y-%m-%d"`. Supply a reader for that camera's columns, time zone, observing-night boundary, target associations, and quality rules.
+
+The `nightly_log_adapter` path selects a trusted Python script relative to the profile directory. The engine invokes it with `--nightly-input <file> --output-dir <new-directory>`, preserves the incoming filename, and runs it from the profile directory. `SURVEY_STRATEGY_PROFILE` gives the path to the selected profile.
+
+1. Read the supplied night and the history needed to produce the complete replacement ledger. Write `exposures.csv`, `nightly_import.csv` (per-night audit) and `import_summary.json` to the supplied output directory. Use the exposure schema described above. Include one row per observing night in the audit, with an ISO date in the `night` column. The summary must be a JSON object.
+2. Print a JSON object to standard output containing the ISO `night` and a project-relative `archive_path` under `raw/nightly/` with the incoming filename. When the observing night already has a selected file, return its project-relative `previous_archive_path` so switching sources requires `--replace`. Return `nightly_result` for the night's statistics and `product_counts` for optional products when available.
+3. To publish additional telescope-specific products, return a `products` mapping from staged filenames to project-relative destinations under `logs/`. The engine validates the candidate exposures, archives the original source and publishes the outputs for `report`, `map`, and `plan`. The full WFST data checkout's `wfst/tools/rebuild_logs.py` implements this interface. [Shared nightly import module](../wfst_strategy/nightly_update.py)
+
 ### Import existing files
 
 The WFST log adapter recognizes `WF<number>sci` and numeric dither suffixes. For DH and EX targets, supply an exact `log_name`. Unmatched names contribute to the skipped count. The example below interprets timestamps in exposure IDs using Asia/Shanghai and applies the source-count threshold from the notebook's plotting code. For operational use, the observing team should choose the time convention and quality threshold.
@@ -67,13 +98,33 @@ python -m wfst_strategy --profile examples/wfst/project.json temp cancel --progr
 
 To supply independent coordinates, use `--ra 15.2 --dec 25` in place of `--from-target`. By default, requests are stored in `state/requests.sqlite3` relative to the profile directory. Set `request_store` to choose another database path. A change creates a new revision. Resubmitting the same change retains the existing revision. Supply the full band list when editing it. The `--count` value applies to each listed band, and this version uses the same exposure count and duration for every band in a sequence. Frequency reports count actual exposures. Sequence completion uses the recipe loaded for the current run. The scheduler skips expired windows. You can still look up a canceled request and its associated exposures.
 
+## Generate operational WFST periods
+
+Use the full Data profile with `plan-night` to generate WF, DH and recurring EX periods from dated history and the native grid. Independent temp requests use the same command. The profile determines the paths to science inputs, history and publications. [Native recipe, flags and output files](../skills/survey-strategy/references/utilities.md#wfst-science-periods)
+
 ## Draft a nightly schedule
+
+The selected telescope’s `project.json` supplies its fixed `site.latitude_deg`, `site.longitude_deg`, and `site.elevation_m`. With no site coordinates, the planner uses Lenghu (38.60638° N, 93.8972° E, 4163 m). Supply all three values together when specifying a site. Solar times, target visibility, Moon separation, and exposure altitudes in the CSV use the same location. The draft JSON records the coordinates in `site` and their source in `site_source`. The profile’s `timezone` sets the local dates and time labels.
+
+For a full night, give `--night` the date of the evening at the observing site. With no date or times, `plan` uses the site's current calendar date, so a request before noon selects the upcoming evening.
+
+```sh
+python -m wfst_strategy --profile examples/wfst/project.json plan --night 2026-12-02 --output output/wfst-draft.json
+```
+
+The planner selects the longest continuous interval with the Sun below `night_sun_altitude_deg`, an optional top-level profile setting. The search covers one observing night between successive local `night_boundary_hour` boundaries (noon for WFST). In continuous darkness it uses that entire interval. If the Sun stays above the threshold, it reports that there is no solar window. The default of −19° comes from the full-night WFST notebook’s `night_window(..., alt=-19.0)` call.
+
+At Lenghu on December 2, 2026, it gives approximately 20:02:56 that evening to 07:05:03 on December 3 (UTC+08:00). To reproduce the notebook's special 02:15 start, add `--start 2026-12-03T02:15:00+08:00` to the command above. The end still comes from morning twilight. With only `--end`, the start still comes from evening twilight. The profile's visibility limits still apply to every exposure.
+
+For a fixed allocation, pass both timestamps with UTC offsets. The planner uses the supplied interval directly. If you omit `--night`, the supplied timestamp identifies the observing night, treating the end as exclusive. If you include `--night`, the allocation must belong to that night.
 
 ```sh
 python -m wfst_strategy --profile examples/wfst/project.json plan --start 2026-12-04T20:00:00+08:00 --end 2026-12-05T02:00:00+08:00 --available-bands g r --output output/wfst-draft.json
 ```
 
-The CSV and PNG are saved automatically in `obs/` beside the active `project.json`. The example above writes `examples/wfst/obs/261204_daily_update.csv` and `examples/wfst/obs/261204_daily_update.png`. Both use the same local observing-night date, computed from the profile time zone and `night_boundary_hour`, including when an allocation continues past midnight. A new run for that night replaces both files with the latest draft for the requested interval. The command also writes the detailed JSON draft to `--output`, or prints it when that option is omitted.
+The CSV and PNG are saved automatically in `obs/YYMMDD/` beside the active `project.json`. The example above writes `examples/wfst/obs/261204/261204_daily_update.csv` and `examples/wfst/obs/261204/261204_daily_update.png`. Both use the same local observing-night date, computed from the profile time zone and `night_boundary_hour`, including when an allocation continues past midnight. A rerun updates an existing generic draft for that night. If the directory already contains native period CSVs, the command stops to preserve the published period sequence. The command also writes the detailed JSON draft to `--output`, or prints it when that option is omitted.
+
+For WFST, `plan-night` schedules successive periods and publishes the numbered files with the merged observing commands. [WFST period workflow](../skills/survey-strategy/references/utilities.md#wfst-science-periods)
 
 To redraw the saved draft with the same profile, run the renderer directly.
 

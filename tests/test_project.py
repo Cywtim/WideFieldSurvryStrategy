@@ -33,8 +33,8 @@ class ProjectTests(unittest.TestCase):
         result = json.loads(draft.stdout)
         self.assertEqual([(e["target_id"], e["band"]) for e in result["exposures"]], [("A", "i")])
         # After midnight UTC, the allocation still belongs to the December 8 observing night.
-        obs_dir = telescope / "obs"
-        csv_path = obs_dir / "261208_daily_update.csv"
+        night_dir = telescope / "obs" / "261208"
+        csv_path = night_dir / "261208_daily_update.csv"
         png_path = csv_path.with_suffix(".png")
         self.assertEqual(result["daily_update"], {"csv": str(csv_path.resolve()), "png": str(png_path.resolve())})
         with csv_path.open(newline="") as stream:
@@ -56,7 +56,8 @@ class ProjectTests(unittest.TestCase):
         with csv_path.open(newline="") as stream:
             self.assertEqual(list(csv.reader(stream)), saved[:1])
         self.assertNotEqual(png_path.read_bytes(), old_image)
-        self.assertEqual(set(obs_dir.iterdir()), {csv_path, png_path})
+        self.assertEqual(set(night_dir.iterdir()), {csv_path, png_path})
+        self.assertEqual(set(night_dir.parent.iterdir()), {night_dir})
 
     def test_requests_survive_invalid_first_submission_edits_and_cancel(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -7,7 +7,6 @@ import sys
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from . import __version__, config, history, requests
 
@@ -18,20 +17,48 @@ def arguments():
     parser.add_argument("--profile", required=True, type=Path, help="Path to this project's JSON profile")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("validate", help="Check profiles, catalog references and normalized log")
+    logs = sub.add_parser("logs", help="Update observed history from a native telescope night file")
+    log_actions = logs.add_subparsers(dest="action", required=True)
+    ingest = log_actions.add_parser("update", help="Archive and import one night's observations")
+    ingest.add_argument("file", type=Path)
+    ingest.add_argument("--replace", action="store_true", help="Replace a changed archived night file")
     for command in ("report", "map", "plan"):
         job = sub.add_parser(command)
         job.add_argument("--exposures", type=Path, help="Override normalized CSV for this run")
         if command == "plan":
             job.add_argument("--available-bands", nargs="+", help="Filters available in this allocation")
-            job.description = "Draft the allocation and save its daily CSV and sky map next to the profile under obs/."
-            job.add_argument("--start", required=True, type=config.instant)
-            job.add_argument("--end", required=True, type=config.instant)
+            job.description = "Draft the allocation and save its daily CSV and sky map under obs/YYMMDD/ beside the profile."
+            job.add_argument("--night", type=date.fromisoformat,
+                             help="Local observing-night date (default with no bounds: today's date at the site)")
+            job.add_argument("--start", type=config.instant, help="Override the solar start (ISO timestamp with offset)")
+            job.add_argument("--end", type=config.instant, help="Override the solar end (ISO timestamp with offset)")
         else:
             job.add_argument("--as-of", required=True, type=date.fromisoformat, help="Inclusive observing night")
             job.add_argument("--since", type=date.fromisoformat)
         if command == "map":
             job.add_argument("--band")
         job.add_argument("--output", type=Path, required=(command == "map"))
+    native = sub.add_parser("plan-night", help="Generate fresh WFST science periods from grid and observed history")
+    native.add_argument("--night", required=True, type=date.fromisoformat, help="Local evening date")
+    native.add_argument("--start", type=config.instant, help="Override solar dusk (timestamp with offset)")
+    native.add_argument("--end", type=config.instant, help="Override solar dawn (timestamp with offset)")
+    native.add_argument("--wf-bands", nargs="+", metavar="BAND")
+    native.add_argument("--dh-bands", nargs="+", metavar="BAND")
+    native.add_argument("--recipe", type=Path, help="JSON overrides to the native nightly recipe")
+    native.add_argument("--spec", type=Path, help="JSON with independent temp requests and timing constraints")
+    native.add_argument("--temp", nargs="+", metavar="ID", help="Registered temporary request IDs")
+    native.add_argument("--output-dir", type=Path, help="New trial directory; default publishes a new obs/YYMMDD")
+    periods = sub.add_parser("plan-periods", help="Place independent temp requests at observing-period boundaries")
+    periods.add_argument("--night", required=True, type=date.fromisoformat, help="Local observing-night date")
+    inputs = periods.add_mutually_exclusive_group()
+    inputs.add_argument("--period-dir", type=Path, help="Indexed source night (default: profile's obs/YYMMDD)")
+    inputs.add_argument("--native-csv", type=Path, help="Finalized full-night CSV from an unpublished native run")
+    periods.add_argument("--native-period-csv", nargs="+", type=Path, help="That run's numbered native period CSVs")
+    periods.add_argument("--spec", type=Path, help="JSON with requests and optional timing, grouping and band settings")
+    periods.add_argument("--temp", nargs="+", metavar="ID", help="Select active temp request IDs from this project")
+    periods.add_argument("--start", type=config.instant, help="Override the solar start (timestamp with offset)")
+    periods.add_argument("--end", type=config.instant, help="Override the solar end (timestamp with offset)")
+    periods.add_argument("--output-dir", type=Path, required=True, help="New trial directory, separate from the source night")
     temp = sub.add_parser("temp")
     actions = temp.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
@@ -49,6 +76,17 @@ def arguments():
             cmd.add_argument("--bands", nargs="+")
             cmd.add_argument("--seconds", type=float)
             cmd.add_argument("--count", type=int)
+            order = cmd.add_mutually_exclusive_group()
+            order.add_argument("--ordered-bands", dest="ordered", action="store_true", default=None)
+            order.add_argument("--any-band-order", dest="ordered", action="store_false", default=None)
+            splitting = cmd.add_mutually_exclusive_group()
+            splitting.add_argument("--keep-together", dest="allow_split", action="store_false", default=None)
+            splitting.add_argument("--allow-split", dest="allow_split", action="store_true", default=None)
+            gaps = cmd.add_mutually_exclusive_group()
+            gaps.add_argument("--max-gap-seconds", type=float, help="Longest gap between bands in period mode")
+            gaps.add_argument("--clear-max-gap", action="store_true")
+            cmd.add_argument("--min-altitude-deg", type=float)
+            cmd.add_argument("--max-altitude-deg", type=float)
     return parser.parse_args()
 
 
@@ -80,14 +118,25 @@ def run(args):
     keys = {(t["program"], t["target_id"]) for t in targets}
     if len(targets) != len(keys):
         raise ValueError("Catalog and stored requests contain the same program/target ID")
+    if args.command == "plan-night":
+        from .native_wfst.plan import generate_night
+        print(generate_night(args, profile, targets))
+        return
+    if args.command == "plan-periods":
+        from .period_plan import run_trial
+        print(run_trial(args, profile, targets))
+        return
+    if args.command == "logs":
+        from .nightly_update import update
+        return publish(update(profile, targets, args.file, args.replace, profile_path=args.profile), None)
     source = getattr(args, "exposures", None) or profile["_root"] / profile["exposures"]
     output = getattr(args, "output", None)
     destinations = [output] if output else []
     if args.command == "plan":
         from .daily_update import daily_paths, write_daily_pair
-        from .planner import plan
+        from .planner import allocation_window, plan
 
-        night = history.observing_night(args.start, ZoneInfo(profile["timezone"]), profile.get("night_boundary_hour", 12))
+        night, start, end = allocation_window(profile, args.start, args.end, args.night)
         csv_path, png_path = daily_paths(profile["_root"], night)
         destinations.extend((csv_path, png_path))
 
@@ -111,7 +160,7 @@ def run(args):
                         "grids": profile["_grid_revisions"], "status": "valid"}, None)
     if args.command == "plan":
         snapshot = history.report(profile, targets, source, night - timedelta(days=1))
-        result = plan(profile, targets, snapshot, args.start, args.end, available_bands=args.available_bands)
+        result = plan(profile, targets, snapshot, start, end, available_bands=args.available_bands)
     else:
         result = history.report(profile, targets, source, args.as_of, args.since)
     result.update(profile_revision=profile["revision"], grid_revisions=profile["_grid_revisions"],

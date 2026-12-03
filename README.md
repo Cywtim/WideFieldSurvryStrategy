@@ -18,9 +18,22 @@ survey-strategy --profile examples/independent/project.json report --as-of 2026-
 
 In the example report, target A has one qualifying visit and is due again on December 8. Target B has one exposure that failed the quality check and zero qualifying visits. Frequency reports and temporary requests require only the Python standard library. You can run both from the repository root with `python -m wfst_strategy`. After installation, you can run `survey-strategy` from any directory by supplying the path to the profile.
 
-Each `plan` run saves an exposure list and sky map beside the selected profile, in `obs/YYMMDD_daily_update.csv` and `obs/YYMMDD_daily_update.png`. The date identifies the local observing night. The WFST example uses the field rectangles and extinction mask included in the Python package. [Nightly schedule format](docs/operations.md#draft-a-nightly-schedule)
+For a full night, run `survey-strategy --profile examples/wfst/project.json plan --night 2026-12-02`. The WFST window starts when the Sun descends through −19° at Lenghu and ends when it rises through −19° the following morning. An explicit `--start` or `--end` replaces that boundary.
+
+Each `plan` run saves an exposure list and sky map beside the selected profile, in `obs/YYMMDD/YYMMDD_daily_update.csv` and `obs/YYMMDD/YYMMDD_daily_update.png`. The date identifies the local observing night. The WFST example uses the field rectangles and extinction mask included in the Python package. [Nightly schedule format](docs/operations.md#draft-a-nightly-schedule)
 
 To redraw a figure from saved results, use `python -m wfst_strategy.plot_sky_map` for an observing-frequency report or `python -m wfst_strategy.plot_daily_plan` for a nightly draft. [Plotting commands and examples](skills/survey-strategy/references/plotting.md)
+
+For operational WFST scheduling, run the independent WFST module with the complete telescope profile. This example generates science periods from observed history and puts all outputs in a new trial directory.
+
+```sh
+survey-strategy --profile /path/to/wfst/project.json plan-night --night 2026-12-03 \
+  --wf-bands u r --dh-bands u g r --output-dir /path/to/new/trial
+```
+
+Omit `--output-dir` for a new official night. Use `--temp ID` or `--spec requests.json` to include independent temporary visits. [WFST period workflow](skills/survey-strategy/references/utilities.md#wfst-science-periods)
+
+For an indexed WFST night or an unpublished native schedule, `plan-periods` compares temporary visits at the boundaries of WF and DH periods. A trial contains its own period files and a comparison with the source night. [Independent temp periods](skills/survey-strategy/references/temporary-periods.md)
 
 ## Companion data repository
 
@@ -33,7 +46,13 @@ profile=wfst/project.json
 python -m wfst_strategy --profile "$profile" validate
 ```
 
-From any working directory, `--profile` accepts an absolute path or a path relative to that directory. Catalogs, logs and request storage configured with relative paths resolve from `project.json`. The nightly CSV and PNG go into `obs/` beside it. A relative CLI `--output` path resolves from the working directory.
+The full WFST profile accepts nightly Excel (.xlsx), CSV and delimited text (.txt) files. For example, from the data repository root, import the delivered December 2 workbook with one command.
+
+```sh
+python -m wfst_strategy --profile wfst/project.json logs update /path/to/WFST_261202.xlsx
+```
+
+From any working directory, `--profile` accepts an absolute path or a path relative to that directory. Catalogs, logs and request storage configured with relative paths resolve from `project.json`. A relative CLI `--output` path resolves from the working directory. The nightly CSV and PNG go into `obs/YYMMDD/` beside the profile. The WFST module generates the numbered periods and merged products in the same dated directory.
 
 ## Using the DSH skill
 
