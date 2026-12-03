@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,17 @@ class ProjectTests(unittest.TestCase):
             created = run("temp", "add", *args, "--from-target", "WF", "1850",
                           "--start","2026-12-04T20:00+08:00","--end","2026-12-04T23:00+08:00")
             self.assertEqual((created["revision"], created["field_id"]), (1, "1850"))
+            self.assertEqual(created["recipe"]["placement"], "auto")
+            # A store created before placement was configurable can be read and edited in place.
+            conf = json.loads(profile.read_text())
+            path = work / conf.get("request_store", "state/requests.sqlite3")
+            with sqlite3.connect(path) as database:
+                del created["recipe"]["placement"]
+                database.execute("UPDATE revisions SET body=? WHERE target=? AND revision=1",
+                                 (json.dumps(created), "T1"))
+            self.assertEqual(run("temp", "list")["requests"][0]["recipe"]["placement"], "auto")
+            self.assertEqual(run("temp", "edit", *args, "--placement", "auto")["revision"], 1)
+            self.assertNotEqual(cli(profile, "temp", "edit", *args, "--placement", "up").returncode, 0)
             self.assertEqual(run("temp","edit",*args,"--bands","r","g")["revision"], 2)
             self.assertEqual(run("temp","edit",*args,"--bands","r","g")["revision"], 2)
             self.assertFalse(run("temp","cancel",*args)["active"])

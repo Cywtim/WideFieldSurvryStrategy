@@ -42,7 +42,28 @@ def _period_kind(number, manifest_row, names, overrides, catalog_kinds, generate
     return next(iter(known)) if len(known) == 1 else "science"
 
 
-def load_periods(directory, night, profile, targets, temp_names, *, period_programs=None, generated=False):
+def _optional_visit_rows(directory, optional_temp):
+    """Index only commands emitted as project temp, even when WF uses the same field name."""
+    if optional_temp is None:
+        comparison = directory / "comparison.json"
+        if not comparison.exists():
+            return {}
+        prior = json.loads(comparison.read_text(encoding="utf-8")).get("trial", {}).get("temp", [])
+        visits = ((r["period_number"], r["row_in_period"], r["target_id"], r["object_name"], r["band"])
+                  for r in prior if r.get("origin") == "project_optional")
+    else:
+        visits = ((v["period"], v["row"], t["target_id"], v["object_name"], band)
+                  for t in optional_temp for band, outcome in t["bands"].items() for v in outcome.get("visits", []))
+    result = {}
+    for period, row, target, name, band in visits:
+        if (period, row) in result:
+            raise ValueError(f"Multiple project temp visits claim period {period}, row {row}")
+        result[period, row] = (target, name, band)
+    return result
+
+
+def load_periods(directory, night, profile, targets, temp_names, *, period_programs=None, generated=False,
+                 optional_temp=None):
     """Return source periods, the backbone without selected temp names, and their former rows.
 
     The index defines real boundaries. Raw and merged files can differ in DH names
@@ -53,6 +74,7 @@ def load_periods(directory, night, profile, targets, temp_names, *, period_progr
     final = _read_csv(directory / night.strftime("%y%m%d_daily_update.csv"))
     overrides = {int(k): v for k, v in (period_programs or {}).items()}
     temp_names = set(temp_names)
+    optional_rows = _optional_visit_rows(directory, optional_temp)
     deep = {t["field_id"]: t for t in targets if t["program"] == "DH" and t.get("log_name")}
     catalog = {t["log_name"]: t["program"].split(".")[0] for t in targets if t.get("log_name")}
     manifest = config.table(directory / "index.csv", (
@@ -92,8 +114,14 @@ def load_periods(directory, night, profile, targets, temp_names, *, period_progr
                        target_id=f[0], object_name=f[0], ra_deg=float(position.ra.deg),
                        dec_deg=float(position.dec.deg), source_row=i, source_period=number,
                        raw_native=r, final_native=f)
+            optional = optional_rows.pop((number, i - used - 1), None)
+            if optional:
+                target_id, name, band = optional
+                if (name, band) != (f[0], f[4]):
+                    raise ValueError(f"Project temp metadata differs from the command in period {number}, row {i - used - 1}")
+                row["optional_temp_id"] = target_id
             source_rows.append(row)
-            if f[0] in temp_names:
+            if row.get("optional_temp_id") in temp_names or f[0] in temp_names:
                 removed.append(row)
                 if released_start is None:
                     released_start = start
@@ -107,12 +135,16 @@ def load_periods(directory, night, profile, targets, temp_names, *, period_progr
                            ("last_shutter_close_utc", source_rows[-1]["end"])):
             if entry.get(key) and abs((config.instant(entry[key]) - value).total_seconds()) > .011:
                 raise ValueError(f"Period {number}: {key} differs from exposure times")
-        kind = _period_kind(number, entry, [r["object_name"] for r in source_rows], overrides, catalog, generated)
+        backbone_names = [r["object_name"] for r in source_rows if "optional_temp_id" not in r]
+        kind = (_period_kind(number, entry, backbone_names, overrides, catalog, generated)
+                if backbone_names else overrides.get(number) or entry.get("kind") or "temp")
         original = dict(id=str(number), kind=kind, rows=source_rows)
         originals.append(original)
         if kept:
             periods.append(dict(original, rows=kept))
         used = stop
+    if optional_rows:
+        raise ValueError(f"Project temp metadata points outside the schedule: {sorted(optional_rows)}")
     if used != len(final) or set(overrides).difference(range(len(manifest))):
         raise ValueError("Full-night rows or period program assignments are outside the index")
     return dict(directory=directory, night=night, periods=periods, original_periods=originals, removed=removed)

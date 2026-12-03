@@ -1,6 +1,6 @@
 # Independent temporary visits at period boundaries
 
-For a fresh WFST night, `plan-night --night YYYY-MM-DD --spec requests.json --output-dir TRIAL` generates the science periods and evaluates the independent requests in one command. Use `plan-periods` to try a time-limited target around an existing sequence of science periods. The science scaffold supplies the pointings, filters, order and integration times. Generate it with the requested WF and DH filters first. A period trial can retime science exposures and preserves their observing commands and relative order.
+For a fresh WFST night, `plan-night --night YYYY-MM-DD --spec requests.json --output-dir TRIAL` generates the science periods and evaluates the independent requests in one command. The native recipe also evaluates its enabled project candidates. These use the project's WF pass and catalog placement rules. An independently requested target uses automatic boundary placement. Use `plan-periods` to try a time-limited target around an existing sequence of science periods. The science scaffold supplies the pointings, filters, order and integration times. Generate it with the requested WF and DH filters first. A period trial can retime science exposures and preserves their observing commands and relative order.
 
 ## Run a trial
 
@@ -19,6 +19,7 @@ This example specifies a one-night request in `ep.json`. The source for this par
 {
   "requests": [{
     "target_id": "EP251020a",
+    "placement": "auto",
     "ra_deg": 74.27660016117,
     "dec_deg": -11.72779976994,
     "bands": ["u", "r"],
@@ -32,6 +33,15 @@ This example specifies a one-night request in `ep.json`. The source for this par
 ```
 
 For a saved request, use `--temp TARGET_ID`; a spec can still supply the period labels and telescope settings. `temp add` and `temp edit` accept `--ordered-bands` or `--any-band-order`, `--keep-together` or `--allow-split`, `--max-gap-seconds`, `--min-altitude-deg` and `--max-altitude-deg`. Use `--clear-max-gap` to remove an earlier limit. One-night JSON requests accept `window_start` and `window_end` with UTC offsets, `min_altitude_deg`, `max_altitude_deg`, `ordered`, `allow_split` and `max_gap_seconds`. By default, the boundary planner can split bands and choose their order. To keep a multicolor sequence together use `"allow_split": false`, and specify an order or maximum gap if the science needs one. The gap runs from shutter close to the next shutter open. Requests are considered in priority order, then by deadline.
+
+## Automatic placement and agent review
+
+Use `"placement": "auto"` or omit the field. The same default applies to existing temp requests. Use `temp add --placement auto` or `temp edit --placement auto` to state it explicitly. Each interior boundary is both after the previous period and before the next. At the start or end of the night, only one neighbor contributes a slew.
+
+1. Run a trial with the intended source night, science filters and all requested targets. In `comparison.json`, inspect each target's `diagnostics[].candidates`. The planner retains up to three distinct per-band boundary choices and checks a bounded set of alternatives. The first is the script's default. The candidate marked `geometry_preferred` has the smallest extra slew among the reported choices. Candidates for a lower-priority target include the higher-priority reservations already selected.
+2. For each band, compare the incoming and outgoing arcs with the direct arc between the two neighbors. The extra angular distance is their sum minus the direct arc. Use the target's altitude over the exposure, how it is rising or setting, and the filter and waiting costs to interpret a close decision. With a request to favor relative position, choose the lowest feasible detour consistent with the requested time window and scientific priorities. Compare the whole route when bands may split.
+3. Use the chosen candidate's `boundary_by_band` in the **one-night request** and rerun with the same profile, date, filters, other requests and source schedule. For a registered request supplied via `--temp EP251020a`, a spec such as `{"requests":[{"target_id":"EP251020a","boundary_by_band":{"u":2,"r":3}}]}` applies those choices for that run. The numbers in this example belong to one science schedule. Number 0 is the opening, and number N follows the last of N source periods. Match the adjacent source period IDs, kinds and pointings when checking the result. Inserting temp periods changes the numbering in the final index.
+4. A full science night may need time reserved at a boundary. `plan-night` includes possible reservations under `reservation_proposals.diagnostics` when it replans. A proposal estimates where to make room. Rerun it to generate and validate the actual night before choosing it. Check the final `placements`, `status`, science changes and any `visibility_violations`. If several visits compete, check every requested target again. Report a chosen side relative to both neighbors and include the reason for the choice.
 
 ## Timing, visibility and results
 

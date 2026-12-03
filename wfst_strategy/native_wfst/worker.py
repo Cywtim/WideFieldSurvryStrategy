@@ -23,8 +23,8 @@ def main():
     random.seed(seed)
     np.random.seed(seed)
     options = build_options(profile, night, wf_bands=settings["wf_bands"], dh_bands=settings["dh_bands"],
-                            overrides=settings["overrides"])
-    for program in ("EX", "WF"):
+                            overrides=settings["overrides"], explicit_temp_ids=settings.get("explicit_temp_ids", []))
+    for program in ("EX", "WF", "temp"):
         options[f"{program.lower()}_alt_limits"] = altitude_limits(profile, program, settings["constraints"])
     # The native clock receives local CST strings. The CLI accepts offset-aware ISO times.
     cst = timezone(timedelta(hours=8))
@@ -41,7 +41,10 @@ def main():
                                    pointing_file=data / "DHugr_pointing_new.txt")
     if merged is None:
         raise ValueError(f"No observable native science period in the allocation on {night}")
-    meta["ex_omissions"] = survey.ex_omissions
+    meta["optional_temp"] = survey.optional_results()
+    meta["ex_omissions"] = [
+        issue for issue in survey.ex_omissions if any(name not in survey.optional_temp for name in issue["targets"])
+    ]
     meta["wf_omissions"] = survey.wf_omissions
     manifest = dict(merged=str(Path(merged).relative_to(work)),
                     periods=[str(Path(csv_path).relative_to(work)) for csv_path, _ in survey.period_files],

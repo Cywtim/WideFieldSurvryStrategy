@@ -53,7 +53,58 @@ def altitude_limits(profile, program, spec=None):
     return low, high
 
 
-def _recurring_options(profile, recipe, night, wf_bands):
+def _append_extra(options, row, pointing, path):
+    name = row["source_name"]
+    options["extra_id"].append(pointing)
+    options["extra_name"].append(name)
+    options["extra_exp"].append(numeric(row["exposure_seconds"], "exposure seconds", 0.001, 86400))
+    options["extra_group"].append(int(row["legacy_group"]) if row["legacy_group"] else None)
+    distance = row["legacy_max_separation_rad"]
+    options["extra_dist"].append(numeric(distance, "maximum separation", 0, math.pi) if distance else None)
+    if row["placement"] not in {"before", "after"} or row["mandatory"].lower() not in {"true", "false"}:
+        raise ValueError(f"{path}: invalid placement or mandatory flag on {name!r}")
+    options["extra_when"].append(row["placement"])
+    options["extra_must"].append(row["mandatory"].lower() == "true")
+    cadence = row["cadence"]
+    options["extra_cadence"].append(numeric(cadence, "cadence minutes", 0.001, 1440) if cadence else None)
+
+
+def _optional_targets(options, root, catalog, night, explicit_ids):
+    path = root / catalog
+    columns = ("source_name", "enabled", "field_id", "ra_deg", "dec_deg", "window_start", "window_end",
+               "exposure_seconds", "legacy_group", "legacy_max_separation_rad", "placement", "mandatory", "cadence")
+    targets = []
+    names = set(options["extra_name"])
+    for row in table(path, columns):
+        name = row["source_name"]
+        enabled = row["enabled"].strip().lower()
+        if not name or name in names or enabled not in {"true", "false"}:
+            raise ValueError(f"{path}: missing or duplicate source name, or invalid enabled flag on {name!r}")
+        names.add(name)
+        if enabled == "false" or name in explicit_ids:
+            continue
+        start, end = [date.fromisoformat(row[k]) if row[k] else None for k in ("window_start", "window_end")]
+        if start and end and start > end:
+            raise ValueError(f"{path}: reversed observing nights on {name!r}")
+        if (start and night < start) or (end and night > end):
+            continue
+        if row["mandatory"].lower() != "false":
+            raise ValueError(f"{path}: project optional target {name!r} must have mandatory=false")
+        if row["field_id"]:
+            pointing = int(row["field_id"])
+            if pointing < 0 or row["ra_deg"] or row["dec_deg"]:
+                raise ValueError(f"{path}: {name!r} requires either a grid field ID or coordinates")
+        else:
+            pointing = list(map(math.radians, coords(row["ra_deg"], row["dec_deg"])))
+        _append_extra(options, row, pointing, path)
+        targets.append(dict(target_id=name, field_id=pointing if row["field_id"] else None,
+                            exposure_seconds=options["extra_exp"][-1]))
+        if row["cadence"]:
+            targets[-1]["cadence_minutes"] = options["extra_cadence"][-1]
+    return targets
+
+
+def _recurring_options(profile, recipe, night, wf_bands, explicit_ids):
     programs = recipe["recurring_programs"]
     if not isinstance(programs, list) or len(set(programs)) != len(programs):
         raise ValueError("recurring_programs must be a list of distinct recurring program names")
@@ -84,25 +135,17 @@ def _recurring_options(profile, recipe, night, wf_bands):
             ra = (ra + float(row["odd_day_ra_delta_deg"] or 0)) % 360
             dec += float(row["odd_day_dec_delta_deg"] or 0)
             ra, dec = coords(ra, dec)
-        result["extra_id"].append([math.radians(ra), math.radians(dec)])
-        result["extra_name"].append(row["source_name"])
-        result["extra_exp"].append(numeric(row["exposure_seconds"], "exposure seconds", 0.001, 86400))
-        result["extra_group"].append(int(row["legacy_group"]))
-        distance = row["legacy_max_separation_rad"]
-        result["extra_dist"].append(numeric(distance, "maximum separation", 0, math.pi) if distance else None)
-        if row["placement"] not in {"before", "after"} or row["mandatory"].lower() not in {"true", "false"}:
-            raise ValueError(f"{path}: invalid placement or mandatory flag on {key}")
-        result["extra_when"].append(row["placement"])
-        result["extra_must"].append(row["mandatory"].lower() == "true")
-        cadence = row["cadence"]
-        result["extra_cadence"].append(numeric(cadence, "cadence minutes", 0.001, 1440) if cadence else None)
+        _append_extra(result, row, [math.radians(ra), math.radians(dec)], path)
     missing = set(programs) - {program for program, target in seen}
     if missing:
         raise ValueError(f"{path}: no targets for {sorted(missing)}")
+    if recipe.get("optional_temp_catalog"):
+        result["optional_temp"] = _optional_targets(result, Path(profile["_root"]),
+                                                   recipe["optional_temp_catalog"], night, explicit_ids)
     return result
 
 
-def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=None):
+def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=None, explicit_temp_ids=()):
     """Build native science settings. Explicit band lists take precedence over the nightly recipe.
 
     Overrides may supply wf_bands, dh_bands, recurring_programs, excluded_dh_groups or
@@ -148,10 +191,11 @@ def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=Non
         exgroups=excluded,
         ex_alt_limits=altitude_limits(profile, "EX"),
         wf_alt_limits=altitude_limits(profile, "WF"),
+        temp_alt_limits=altitude_limits(profile, "temp"),
         wf_exp_time=profile["programs"]["WF"]["exposure_seconds"],
         dh_exp_time=deep_program["exposure_seconds"],
         dh_filter_change=numeric(profile["period_planning"]["instrument"]["filter_change_seconds"],
                                  "filter change seconds", 0, 86400),
     )
-    options.update(_recurring_options(profile, recipe, night, wide))
+    options.update(_recurring_options(profile, recipe, night, wide, set(explicit_temp_ids)))
     return options

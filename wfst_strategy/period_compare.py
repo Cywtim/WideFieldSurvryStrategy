@@ -33,7 +33,7 @@ def _commands(rows):
 def _temp_details(selected, site, zone):
     if not selected:
         return []
-    rows = [r for r, _, _ in selected]
+    rows = [r for r, _, _, _ in selected]
     coordinates = _commands(rows)
     with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
         def altitude(times):
@@ -43,11 +43,12 @@ def _temp_details(selected, site, zone):
         opens = altitude([r["start"] for r in rows])
         closes = altitude([_close(r) for r in rows])
     return [
-        dict(target_id=r["target_id"], object_name=r.get("object_name", r["target_id"]),
+        dict(target_id=r.get("optional_temp_id", r["target_id"]), object_name=r.get("object_name", r["target_id"]),
              band=r["band"], seconds=r["seconds"], period=p["id"], period_number=number,
-             host_kind=p["kind"], open_local=_local(r["start"], zone), close_local=_local(_close(r), zone),
+             host_kind=p["kind"], row_in_period=row_index,
+             origin="project_optional" if r.get("optional_temp_id") else "independent", open_local=_local(r["start"], zone), close_local=_local(_close(r), zone),
              open_altitude_deg=_round(a), close_altitude_deg=_round(b))
-        for (r, p, number), a, b in zip(selected, opens, closes)
+        for (r, p, number, row_index), a, b in zip(selected, opens, closes)
     ]
 
 
@@ -56,11 +57,11 @@ def _summary(periods, removed_ids, start, end, site, zone, instrument):
     by_kind = defaultdict(Counter)
     for number, p in enumerate(periods):
         rows = p["rows"]
-        for r in rows:
-            is_temp = p["kind"].lower() == "temp" or r.get("source_row") in removed_ids
+        for row_index, r in enumerate(rows):
+            is_temp = r.get("optional_temp_id") or p["kind"].lower() == "temp" or r.get("source_row") in removed_ids
             by_kind["temp" if is_temp else p["kind"]][r["band"]] += 1
             if is_temp:
-                selected.append((r, p, number))
+                selected.append((r, p, number, row_index))
         period_list.append(dict(id=p["id"], period_number=number, kind=p["kind"], exposures=len(rows),
                                 bands=dict(Counter(r["band"] for r in rows))))
         timeline.extend(rows)

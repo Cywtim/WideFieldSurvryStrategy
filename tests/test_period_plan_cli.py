@@ -96,6 +96,8 @@ class PeriodPlanCliTests(unittest.TestCase):
         self.plan(out, "--period-dir", self.obs)
         report = json.loads((out / "comparison.json").read_text())
         self.assertEqual(report["unplaced"], [])
+        settings = json.loads((out / "trial-input.json").read_text())
+        self.assertEqual(settings["requests"][0]["placement"], "auto")
         self.assertEqual(report["retained_science"]["expected"], 3)
         self.assertTrue(report["retained_science"]["same_order_and_count"])
         self.assertEqual(len(report["baseline"]["temp"]), 1)
@@ -143,3 +145,21 @@ class PeriodPlanCliTests(unittest.TestCase):
         bad = self.root / "wrong-filters"
         self.assertIn("WF scaffold contains disallowed filters", self.plan(bad, "--period-dir", self.obs, ok=False).stderr)
         self.assertFalse(bad.exists())
+
+    def test_registered_placement_can_be_bound_for_one_night(self):
+        self.populate(include_ep=False)
+        self.register()
+        choices = {"r": 2, "u": 2}
+        options = json.loads(self.spec.read_text())
+        options["requests"] = [{"target_id": "EP", "placement": "auto", "boundary_by_band": choices}]
+        self.spec.write_text(json.dumps(options))
+        out = self.root / "picked"
+        self.plan(out, "--period-dir", self.obs)
+        chosen = json.loads((out / "trial-input.json").read_text())["requests"][0]
+        self.assertEqual(chosen["boundary_by_band"], choices)
+        self.assertEqual(chosen["exposure_seconds"], 15)
+        report = json.loads((out / "comparison.json").read_text())
+        self.assertEqual([p["boundary"] for p in report["placements"]], [2])
+        saved = json.loads(self.invoke("temp", "list").stdout)["requests"][0]
+        self.assertNotIn("boundary_by_band", saved["recipe"])
+        self.assertEqual(saved["revision"], 1)

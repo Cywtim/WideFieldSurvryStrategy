@@ -94,6 +94,71 @@ class BoundaryPlannerTests(unittest.TestCase):
         self.assertEqual(sum(p['extra_filter_changes'] for p in result['placements']), 1)
         self.assertEqual(sum(p['added_setup_seconds'] for p in result['placements']), 30)
 
+    def test_auto_candidates_report_commanded_geometry_and_can_be_reselected(self):
+        start = row(0, ra=55, target_id="WF-first")
+        end = row(30, ra=359, target_id="WF-last")
+        following = row(120, ra=1, target_id="DH-first")
+        far = row(260, ra=85, target_id="DH-last")
+        inputs = [period("WF", [start, end]), period("DH", [following, far])]
+        target = dict(req(window_start=at(50)), ra_deg=0)
+
+        automatic = schedule(inputs, [target], BASE, at(0), at(500))
+        explicit = schedule(inputs, [dict(target, placement="auto")], BASE, at(0), at(500))
+        self.assertEqual(automatic, explicit)
+        paths = automatic["diagnostics"][0]["candidates"]
+        self.assertEqual(paths[0]["boundary_by_band"], {"r": 1})
+        visit = paths[0]["visits"][0]
+        self.assertEqual(visit["after_science_period"]["id"], "WF")
+        self.assertEqual(visit["before_science_period"]["id"], "DH")
+        self.assertEqual(visit["previous_pointing"]["target_id"], "WF-last")
+        self.assertEqual(visit["next_pointing"]["target_id"], "DH-first")
+        self.assertLess(visit["incoming_deg"], .3)
+        self.assertAlmostEqual(visit["detour_deg"], visit["incoming_deg"] + visit["outgoing_deg"] - visit["direct_deg"])
+        self.assertIn(visit["altitude_trend"], {"rising", "setting", "level"})
+        self.assertGreater(len(paths), 1)
+        other = paths[1]
+        chosen = dict(target, boundary_by_band=other["boundary_by_band"])
+        replay = schedule(inputs, [chosen], BASE, at(0), at(500))
+        self.assertFalse(replay["unplaced"])
+        actual = replay["diagnostics"][0]["candidates"][0]
+        self.assertEqual(actual["boundary_by_band"], other["boundary_by_band"])
+        self.assertEqual(actual["visits"], other["visits"])
+        self.assertEqual(replay["placements"][0]["boundary"], other["boundary_by_band"]["r"])
+
+    def test_agent_can_review_a_shorter_detour_with_more_filter_changes(self):
+        fields = [(85, "r"), (130, "r"), (190, "r"), (240, "r"), (290, "r"), (350, "g"), (10, "g"), (85, "r")]
+        inputs = [period(str(i), [dict(row(100 + i*200, band, ra=ra), dec_deg=0)])
+                  for i, (ra, band) in enumerate(fields)]
+        target = dict(req(), ra_deg=0, dec_deg=0)
+        result = schedule(inputs, [target], BASE, at(0), at(1800))
+        options = result["diagnostics"][0]["candidates"]
+        self.assertEqual(len(options), 3)
+        shortest = next(v for v in options if v["geometry_preferred"])
+        self.assertNotEqual(shortest["boundary_by_band"], options[0]["boundary_by_band"])
+        self.assertEqual(shortest["boundary_by_band"], {"r": 6})
+        self.assertAlmostEqual(shortest["extra_slew_deg"], 0)
+        self.assertEqual(shortest["extra_filter_changes"], 2)
+        self.assertEqual(options[0]["extra_filter_changes"], 0)
+
+    def test_boundary_selection_is_checked_during_search_and_reservation(self):
+        inputs = [period("DH", [row(0, original_start=at(0))]),
+                  period("WF", [row(20, original_start=at(20))])]
+        target = req(window_start=at(20), window_end=at(40), boundary_by_band={"r": 1})
+        diag = []
+        self.assertTrue(schedule(inputs, [target], BASE, at(0), at(40))["unplaced"])
+        self.assertEqual(science_reservations(inputs, [target], BASE, at(0), at(40), {}, diagnostics=diag), {1: 20})
+        self.assertEqual(diag[0]["candidates"][0]["boundary_by_band"], {"r": 1})
+        for invalid in ({"g": 1}, {"r": -1}, {"r": 3}, {"r": True}, {"r": "1"}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "boundary_by_band"):
+                schedule(inputs, [dict(target, boundary_by_band=invalid)], BASE, at(0), at(40))
+        with self.assertRaisesRegex(ValueError, "placement"):
+            schedule(inputs, [dict(target, placement="after")], BASE, at(0), at(40))
+        pins = {"u": 1, "r": 0}
+        impossible = req(bands=("u", "r"), seconds=5, ordered=True, boundary_by_band=pins)
+        self.assertTrue(schedule(inputs, [impossible], BASE, at(0), at(400))["unplaced"])
+        together = dict(impossible, ordered=False, allow_split=False)
+        self.assertTrue(schedule(inputs, [together], BASE, at(0), at(400))["unplaced"])
+
     def test_compacts_only_the_suffix_after_a_released_temp(self):
         science = period('WF', [row(0), row(130, released_before=True, released_start=at(70)), row(155)])
         # The final request must follow the indicated visibility window start.

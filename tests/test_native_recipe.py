@@ -68,6 +68,63 @@ class NativeRecipeTest(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(even["extra_id"][0][0]), 359.5)
         self.assertEqual(odd["extra_id"][1], even["extra_id"][1])
 
+    def test_enabled_project_optional_candidates_are_additive_and_date_scoped(self):
+        root = self.profile["_root"]
+        recipe = json.loads((root / "recipe.json").read_text())
+        recipe["optional_temp_catalog"] = "optional.csv"
+        (root / "recipe.json").write_text(json.dumps(recipe))
+        columns = ("source_name", "field_id", "ra_deg", "dec_deg", "window_start", "window_end",
+                   "enabled", "exposure_seconds", "legacy_group", "legacy_max_separation_rad",
+                   "placement", "mandatory", "cadence")
+        with (root / "optional.csv").open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(columns)
+            common = (30, 8, 0.2, "after", "false", "")
+            writer.writerows([
+                ("field", 2250, "", "", "2026-12-03", "2026-12-03", "true", *common),
+                ("coords", "", 30, -12, "", "", "true", *common),
+                ("retired", "", 0, 0, "", "", "false", *common),
+                ("expired", "", 0, 0, "", "2026-12-02", "true", *common),
+                ("future", "", 0, 0, "2026-12-04", "", "true", *common),
+            ])
+
+        dec3 = build_options(self.profile, "2026-12-03", explicit_temp_ids=["EP"])
+        self.assertEqual(dec3["extra_name"], ["repeat", "repeat", "field", "coords"])
+        self.assertEqual(dec3["extra_id"][2], 2250)
+        self.assertEqual(dec3["extra_id"][3], [math.radians(30), math.radians(-12)])
+        self.assertEqual(dec3["optional_temp"], [
+            {"target_id": "field", "field_id": 2250, "exposure_seconds": 30},
+            {"target_id": "coords", "field_id": None, "exposure_seconds": 30},
+        ])
+        promoted = build_options(self.profile, "2026-12-03", explicit_temp_ids=["coords"])
+        self.assertEqual(promoted["extra_name"], ["repeat", "repeat", "field"])
+        following_night = build_options(self.profile, "2026-12-04")
+        self.assertEqual(following_night["extra_name"], ["repeat", "repeat", "coords", "future"])
+
+    def test_optional_selection_reasons_distinguish_gates_and_failed_visits(self):
+        from wfst_strategy.native_wfst.scheduler import AutoSurvey
+
+        def gate(altitude, proximity):
+            return {"altitude_ok": altitude, "separation_ok": proximity}
+
+        survey = AutoSurvey.__new__(AutoSurvey)
+        survey.wf_filters = ["u", "r"]
+        survey.ex_omissions = [{"targets": ["preflight"], "reason": "window", "band": "r"}]
+        checks = {
+            "no_visits": [], "low": [gate(False, True)], "far": [gate(True, False)],
+            "low_and_far": [gate(False, False)], "mismatch": [gate(True, False), gate(False, True)],
+            "preflight": [dict(gate(True, True), selected=True)],
+        }
+        survey.optional_temp = {name: dict(target_id=name, checks=rows, bands={}) for name, rows in checks.items()}
+        survey.optional_temp["preflight"]["bands"]["u"] = dict(status="scheduled", visits=[{"row": 2}])
+        output = {target["target_id"]: target["bands"] for target in survey.optional_results()}
+        self.assertEqual([output[key]["r"]["reason"] for key in checks], [
+            "no_candidate_period", "altitude_gate", "proximity_gate", "altitude_and_proximity_gates",
+            "altitude_and_proximity_never_coincided", "window",
+        ])
+        self.assertEqual(output["preflight"]["u"]["status"], "scheduled")
+        self.assertEqual(output["preflight"]["r"]["evidence"], survey.ex_omissions)
+
     def test_explicit_bands_and_group_layout(self):
         opts = build_options(self.profile, "2026-12-03", wf_bands=["u", "r"],
                              overrides={"wf_bands": ["g"], "excluded_dh_groups": [97]})

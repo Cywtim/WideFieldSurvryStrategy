@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .. import config
 from ..period_io import _trial_destination, write_trial
-from ..period_plan import evaluate_period_plan, report_unplaced
+from ..period_plan import _jsonable, _requests, evaluate_period_plan, report_unplaced
 from ..period_temp import _visible_science, science_reservations
 from ..location import earth_location
 from ..planner import allocation_window
@@ -19,10 +19,10 @@ from .native_inputs import prepare_inputs, rotation_snapshot
 from .time_reference import terrestrial_time
 
 
-def _run_science(work, profile_path, night, start, end, args, wf_bands, dh_bands, gaps, spec):
+def _run_science(work, profile_path, night, start, end, args, wf_bands, dh_bands, gaps, spec, explicit_ids):
     """Run one native simulation with its own ephemeris, random seed, and scratch state."""
     request = dict(profile=str(profile_path.resolve()), night=night.isoformat(), start=start.isoformat(),
-                   end=end.isoformat(), wf_bands=wf_bands, dh_bands=dh_bands, reserved_gaps=gaps,
+                   end=end.isoformat(), wf_bands=wf_bands, dh_bands=dh_bands, reserved_gaps=gaps, explicit_temp_ids=explicit_ids,
                    constraints={key: spec[key] for key in ("period_limits", "instrument") if key in spec},
                    overrides=json.loads(args.recipe.read_text(encoding="utf-8")) if args.recipe else {})
     (work / "settings.json").write_text(json.dumps(request), encoding="utf-8")
@@ -67,6 +67,8 @@ def _generate(args, profile, targets):
     for kind, chosen in (("WF", wf_bands), ("DH", dh_bands)):
         if kind in bands and chosen != bands[kind]:
             raise ValueError(f"Conflicting {kind} filters in --spec and command line")
+    requests = _requests(profile, targets, args.temp or [], spec.get("requests", []), allow_empty=True)
+    explicit_ids = [request["target_id"] for request in requests]
     with TemporaryDirectory(prefix="wfst-night-") as scratch:
         work = Path(scratch)
         if not official:
@@ -77,7 +79,8 @@ def _generate(args, profile, targets):
             data = directory / "data"
             prepare_inputs(profile, night, data)
             science_end = end - timedelta(seconds=trailing)
-            native = _run_science(directory, args.profile, night, start, science_end, args, wf_bands, dh_bands, gaps, spec)
+            native = _run_science(directory, args.profile, night, start, science_end, args,
+                                  wf_bands, dh_bands, gaps, spec, explicit_ids)
             scratch_profile = dict(profile, _root=directory)
             reference = config.daily_plot_reference(profile)
             if isinstance(reference, Path):
@@ -85,8 +88,10 @@ def _generate(args, profile, targets):
             indexed = publish(scratch_profile, targets, night, directory / native["merged"], None,
                               [directory / filename for filename in native["periods"]])
             source = {"generated_by": "native_wfst", "history_before": night.isoformat()}
-            loaded, result, reports = evaluate_period_plan(profile, targets, night, start, end, spec,
-                                                          args.temp or [], indexed, source, generated=True)
+            loaded, result, reports = evaluate_period_plan(
+                profile, targets, night, start, end, spec, args.temp or [], indexed, source, generated=True,
+                resolved_requests=requests, optional_temp=native["settings"].get("optional_temp", []),
+            )
             reports["night-plan.json"] = dict(engine="native_wfst", night=night.isoformat(), project=profile["project"],
                                                profile_revision=profile["revision"], group_versions=profile["native"]["group_versions"],
                                                history_before=night.isoformat(), start_utc=start.isoformat(), end_utc=end.isoformat(),
@@ -100,7 +105,9 @@ def _generate(args, profile, targets):
         if selected[1]["unplaced"]:
             periods = selected[0]["periods"]
             settings = selected[2]["trial-input.json"]
-            gaps = science_reservations(periods, settings["requests"], profile, start, end, settings["instrument"])
+            proposals = []
+            gaps = science_reservations(periods, settings["requests"], profile, start, end, settings["instrument"],
+                                        diagnostics=proposals)
             trailing = gaps.pop(len(periods), 0)
             if (gaps or trailing) and sum(gaps.values()) + trailing < (end - start).total_seconds():
                 try:
@@ -116,6 +123,9 @@ def _generate(args, profile, targets):
                     else:
                         initial_report["reserve_attempt"] = {"gaps": gaps, "trailing": trailing,
                                                              "diagnostics": revised[1]["diagnostics"]}
+            selected[2]["comparison.json"]["reservation_proposals"] = {
+                "source": initial_report["source"], "diagnostics": _jsonable(proposals)
+            }
         loaded, result, reports = selected
         instrument = reports["trial-input.json"]["instrument"]
         limits = reports["trial-input.json"]["period_limits"]

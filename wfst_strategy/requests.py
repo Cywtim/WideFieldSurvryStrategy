@@ -11,6 +11,13 @@ def database(profile):
     return profile["_root"] / profile.get("request_store", "state/requests.sqlite3")
 
 
+def _stored_request(body, profile):
+    target = json.loads(body)
+    default = profile["programs"].get(target["program"], {}).get("placement", "auto")
+    target.setdefault("recipe", {}).setdefault("placement", default)
+    return target
+
+
 def saved(profile):
     path = database(profile)
     if not path.exists():
@@ -21,7 +28,7 @@ def saved(profile):
         rows = conn.execute("""SELECT body FROM revisions r WHERE project=? AND revision=(
             SELECT MAX(revision) FROM revisions WHERE project=r.project AND program=r.program
             AND target=r.target) ORDER BY program,target""", (profile["project"],))
-        return [json.loads(row[0]) for row in rows]
+        return [_stored_request(row[0], profile) for row in rows]
 
 
 def change(profile, catalog, args):
@@ -41,7 +48,7 @@ def change(profile, catalog, args):
         conn.execute("BEGIN IMMEDIATE")
         prior = conn.execute("""SELECT body FROM revisions WHERE project=? AND program=?
             AND target=? ORDER BY revision DESC LIMIT 1""", key).fetchone()
-        old = json.loads(prior[0]) if prior else None
+        old = _stored_request(prior[0], profile) if prior else None
         if args.action == "add":
             if args.from_target:
                 if args.ra is not None or args.dec is not None:
@@ -72,6 +79,11 @@ def change(profile, catalog, args):
                 raise ValueError("Dated requests need --start and --end with offsets")
             check_window(target)
             spec = dict(target.get("recipe", {}))
+            spec.setdefault("placement", profile["programs"][name].get("placement", "auto"))
+            if getattr(args, "placement", None) is not None:
+                spec["placement"] = args.placement
+            if spec["placement"] != "auto":
+                raise ValueError("Temporary request placement must be 'auto'")
             for opt, field in (("bands","bands"),("seconds","exposure_seconds"),("count","exposures_per_band")):
                 value = getattr(args, opt)
                 if value is not None:

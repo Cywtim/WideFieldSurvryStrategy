@@ -74,6 +74,8 @@ def arguments():
             cmd.add_argument("--start")
             cmd.add_argument("--end")
             cmd.add_argument("--bands", nargs="+")
+            cmd.add_argument("--placement", choices=["auto"],
+                             help="Select a period boundary using the neighboring pointings (default: auto)")
             cmd.add_argument("--seconds", type=float)
             cmd.add_argument("--count", type=int)
             order = cmd.add_mutually_exclusive_group()

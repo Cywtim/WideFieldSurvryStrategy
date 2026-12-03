@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from itertools import permutations
+from itertools import islice, permutations
 import math
 
 import astropy.units as u
@@ -15,6 +15,10 @@ import numpy as np
 from .config import coords, instant, numeric, telescope_site
 from .location import earth_location
 from .moon import horizontal_moon
+
+
+MAX_REVIEW_ROUTES = 3
+REVIEW_PROBE_LIMIT = 16
 
 
 def _stamp(value):
@@ -93,15 +97,16 @@ def _visible_science(changed, location, inst, issues=None):
     ras, decs, stamps, low, high, moon_limits = [], [], [], [], [], []
     owners = []
     for index, (period, row) in enumerate(changed):
+        limits = row.get("shutter_limits", period)
         offsets = np.linspace(0.0, row["seconds"], math.ceil(row["seconds"] / 60.0) + 1)
         for offset in offsets:
             owners.append(index)
             stamps.append(row["start"] + _seconds(offset))
             ras.append(row["ra_deg"])
             decs.append(row["dec_deg"])
-            low.append(period.get("min_altitude_deg", inst["min_altitude_deg"]))
-            high.append(period.get("max_altitude_deg", inst["max_altitude_deg"]))
-            moon_limits.append(period.get("min_moon_separation_deg", inst["min_moon_separation_deg"]))
+            low.append(limits.get("min_altitude_deg", inst["min_altitude_deg"]))
+            high.append(limits.get("max_altitude_deg", inst["max_altitude_deg"]))
+            moon_limits.append(limits.get("min_moon_separation_deg", inst["min_moon_separation_deg"]))
     times = Time(stamps)
     frame = AltAz(obstime=times, location=location, pressure=0 * u.hPa)
     pos = SkyCoord(ras, decs, unit=u.deg).transform_to(frame)
@@ -126,7 +131,7 @@ def _visible_science(changed, location, inst, issues=None):
     return valid
 
 
-def _request(raw, inst, start, end):
+def _request(raw, inst, start, end, last_boundary):
     request = dict(raw)
     request["ra_deg"], request["dec_deg"] = coords(raw["ra_deg"], raw["dec_deg"])
     if not isinstance(raw["target_id"], str) or not raw["target_id"].strip():
@@ -134,6 +139,15 @@ def _request(raw, inst, start, end):
     bands = raw["bands"]
     if not isinstance(bands, (list, tuple)) or not bands or any(not isinstance(b, str) or not b.strip() for b in bands) or len(set(bands)) != len(bands):
         raise ValueError("Each temp recipe needs distinct nonempty band names")
+    if raw.get("placement", "auto") != "auto":
+        raise ValueError("Independent temporary requests use placement 'auto'")
+    pins = raw.get("boundary_by_band", {})
+    if not isinstance(pins, dict) or any(band not in bands for band in pins):
+        raise ValueError("boundary_by_band must map requested bands to boundary numbers")
+    if any(type(i) is not int or not 0 <= i <= last_boundary for i in pins.values()):
+        raise ValueError(f"boundary_by_band must use integer boundaries from 0 to {last_boundary}")
+    request["placement"] = "auto"
+    request["boundary_by_band"] = pins
     request["window_start"] = max(start, _stamp(raw.get("window_start") or start))
     request["window_end"] = min(end, _stamp(raw.get("window_end") or end))
     request["exposure_seconds"] = numeric(raw["exposure_seconds"], "exposure_seconds", 0.001, 86400)
@@ -151,6 +165,23 @@ def _request(raw, inst, start, end):
         if key in raw and not isinstance(raw[key], bool):
             raise ValueError(f"{key} must be true or false")
     return request
+
+
+def _leg(left, right):
+    if left is not None and right is not None:
+        return _arc(left["ra_deg"], left["dec_deg"], right["ra_deg"], right["dec_deg"])
+    return None
+
+
+def _period_label(period):
+    return {"id": period["id"], "kind": period["kind"]} if period else None
+
+
+def _pointing(row):
+    if row is None:
+        return None
+    return dict(target_id=row.get("target_id", row.get("object_name")), band=row["band"],
+                ra_deg=row["ra_deg"], dec_deg=row["dec_deg"])
 
 
 def _neighbors(periods, boundary):
@@ -229,9 +260,10 @@ def _simulate(periods, scaffold, slots, requests, skies, inst, start, end, recla
                 if key in last_visit and limit is not None and (opened - last_visit[key]).total_seconds() > limit:
                     return None, f"{key}: maximum inter-exposure gap"
                 alt = sky.altitude(opened)
-                lowest = min(alt, sky.altitude(closed))
+                close_alt = sky.altitude(closed)
+                lowest = min(alt, close_alt)
                 worst_altitude = min(worst_altitude, lowest)
-                row = dict(block, start=opened, end=closed, altitude_deg=alt, min_altitude_deg=lowest)
+                row = dict(block, start=opened, end=closed, altitude_deg=alt, close_altitude_deg=close_alt, min_altitude_deg=lowest)
                 rows.append(row)
                 previous = row
                 last_visit[key] = closed
@@ -245,15 +277,22 @@ def _simulate(periods, scaffold, slots, requests, skies, inst, start, end, recla
                                     "boundary": boundary, "rows": rows})
         prior = left["rows"][-1] if left else None
         next_science = right["rows"][0] if right else None
-        for period in placed_here:
+        for index, period in enumerate(placed_here):
             rows = period["rows"]
+            following = placed_here[index + 1]["rows"][0] if index + 1 < len(placed_here) else next_science
             # Marginal cost of appending each reservation at this boundary.
             # These differences telescope to the actual total even for multiple targets.
             route = [prior, *rows, next_science]
             direct = _transition(prior, next_science, inst)
             steps = [_transition(a, b, inst) for a, b in zip(route, route[1:])]
             cost = tuple(sum(column) - base for column, base in zip(zip(*steps), direct))
-            prior = rows[-1]
+            # Geometry uses the actual adjacent commands, including other temp targets.
+            incoming = _leg(prior, rows[0])
+            outgoing = _leg(rows[-1], following)
+            direct_arc = _leg(prior, following)
+            opening_alt = rows[0]["altitude_deg"]
+            closing_alt = rows[-1]["close_altitude_deg"]
+            trend = "rising" if closing_alt > opening_alt else "setting" if closing_alt < opening_alt else "level"
             placements.append(dict(target_id=period["target_id"], boundary=boundary,
                                    before_period=left["id"] if left else None,
                                    after_period=right["id"] if right else None,
@@ -261,7 +300,13 @@ def _simulate(periods, scaffold, slots, requests, skies, inst, start, end, recla
                                    start=rows[0]["start"], end=_close(rows[-1]),
                                    min_altitude_deg=min(row["min_altitude_deg"] for row in rows),
                                    added_setup_seconds=cost[0], extra_slew_deg=cost[1],
-                                   extra_filter_changes=cost[2]))
+                                   extra_filter_changes=cost[2], placement="auto",
+                                   after_science_period=_period_label(left), before_science_period=_period_label(right),
+                                   previous_pointing=_pointing(prior), next_pointing=_pointing(following),
+                                   incoming_deg=incoming, outgoing_deg=outgoing, direct_deg=direct_arc,
+                                   detour_deg=(incoming or 0.) + (outgoing or 0.) - (direct_arc or 0.),
+                                   open_altitude_deg=opening_alt, close_altitude_deg=closing_alt, altitude_trend=trend))
+            prior = rows[-1]
         output.extend(placed_here)
         if not right:
             break
@@ -295,7 +340,7 @@ def _simulate(periods, scaffold, slots, requests, skies, inst, start, end, recla
     return (output, placements, changed, worst_altitude, max_delay, waiting_seconds), None
 
 
-def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound):
+def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound, *, geometry_first=False):
     """Depth-first exact search over chronological gaps and remaining band subsets.
 
     A cached lower bound includes the best remaining setup and angular cost,
@@ -330,17 +375,20 @@ def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound):
 
     @lru_cache(None)
     def options(index, remaining):
-        _, _, a, b = gaps[index]
+        boundary, _, a, b = gaps[index]
         base = _transition(a, b, inst)
         opts = [(0, (), 0.0, 0.0)]
         available = [i for i in range(len(bands)) if remaining & (1 << i)]
-        sizes = range(1, len(available) + 1) if request.get("allow_split", True) else (len(available),)
+        allowed = [i for i in available if request["boundary_by_band"].get(bands[i], boundary) == boundary]
+        sizes = range(1, len(allowed) + 1) if request.get("allow_split", True) else (len(available),)
         for size in sizes:
             if not size:
                 continue
             # In ordered mode, the next occupied gap receives a prefix of the remaining recipe.
-            choices = (available[:size],) if request.get("ordered") else permutations(available, size)
+            choices = (available[:size],) if request.get("ordered") else permutations(allowed, size)
             for choice in choices:
+                if not choice or any(i not in allowed for i in choice):
+                    continue
                 seq = tuple(blocks[bands[i]] for i in choice)
                 path = (a, *seq, b)
                 steps = [_transition(x, y, inst) for x, y in zip(path, path[1:])]
@@ -352,6 +400,9 @@ def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound):
                 opts.append((mask, seq, cost, arc))
         return opts
 
+    def order(cost, arc):
+        return (arc, cost) if geometry_first else (cost, arc)
+
     @lru_cache(None)
     def lower(index, remaining):
         if not remaining:
@@ -361,7 +412,8 @@ def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound):
         value = (math.inf, math.inf)
         for mask, _, cost, arc in options(index, remaining):
             tail = lower(index + 1, remaining ^ mask)
-            value = min(value, (cost + tail[0], arc + tail[1]))
+            first, second = order(cost, arc)
+            value = min(value, (first + tail[0], second + tail[1]))
         return value
 
     additions = {}
@@ -384,7 +436,8 @@ def _trials(slots, request, blocks, periods, scaffold, sky, end, inst, bound):
         for option in options(index, remaining):
             mask, _, seconds, angle = option
             tail = lower(index + 1, remaining ^ mask)
-            estimate = (round(cost + seconds + tail[0], 7), round(arc + angle + tail[1], 7))
+            first, second = order(cost + seconds, arc + angle)
+            estimate = (round(first + tail[0], 7), round(second + tail[1], 7))
             if math.isfinite(estimate[0]) and estimate <= bound():
                 viable.append((estimate, option))
         for estimate, (mask, seq, seconds, angle) in sorted(viable, key=lambda item: item[0]):
@@ -408,13 +461,15 @@ def schedule(periods, requests, profile, start, end, *, instrument=None):
     return _search(periods, requests, profile, start, end, instrument, measure_gaps=False)
 
 
-def science_reservations(periods, requests, profile, start, end, instrument):
+def science_reservations(periods, requests, profile, start, end, instrument, *, diagnostics=None):
     """Estimate time to reserve at science boundaries before regenerating the native night.
 
     Temp visits obey their own visibility and deadline. Later science commands are
     placeholders for measuring lost time. Only the reservation durations leave this function.
     """
     estimate = _search(periods, requests, profile, start, end, instrument, measure_gaps=True)
+    if diagnostics is not None:
+        diagnostics.extend(estimate["diagnostics"])
     seconds = {}
     prior_delay = 0
     boundary = 0
@@ -432,6 +487,20 @@ def science_reservations(periods, requests, profile, start, end, instrument):
         last_science_end = _close(rows[-1])
         boundary += 1
     return seconds
+
+
+def _placement_totals(placements):
+    return (sum(p["added_setup_seconds"] for p in placements), sum(p["extra_slew_deg"] for p in placements),
+            sum(p["extra_filter_changes"] for p in placements))
+
+
+def _candidate(visits, binding, result, prior_totals):
+    setup, arc, filters = _placement_totals(result[1])
+    return dict(boundary_by_band=binding, added_setup_seconds=setup - prior_totals[0],
+                extra_slew_deg=arc - prior_totals[1], extra_filter_changes=filters - prior_totals[2],
+                visibility_wait_seconds=result[5], min_altitude_deg=min(v["min_altitude_deg"] for v in visits),
+                max_science_delay_seconds=result[4],
+                visits=[dict(v, start=v["start"].isoformat(), end=v["end"].isoformat()) for v in visits])
 
 
 def _search(periods, requests, profile, start, end, instrument, *, measure_gaps):
@@ -454,7 +523,7 @@ def _search(periods, requests, profile, start, end, instrument, *, measure_gaps)
     if len(set(p["id"] for p in periods)) != len(periods):
         raise ValueError("Science period IDs must be unique")
     movable = any(row.get("released_start") is not None for p in periods for row in p["rows"])
-    prepared = [_request(r, inst, start, end) for r in requests]
+    prepared = [_request(r, inst, start, end, len(periods)) for r in requests]
     prepared.sort(key=lambda r: (-r.get("priority", 0), r["window_end"], r["target_id"]))
     by_id = {r["target_id"]: r for r in prepared}
     if len(by_id) != len(prepared):
@@ -469,19 +538,41 @@ def _search(periods, requests, profile, start, end, instrument, *, measure_gaps)
             reasons = Counter()
             best = None
             tested = 0
+            alternatives_tested = 0
+            shortlist = {}
+            least_detour = None
+            winning_signature = None
+            prior_totals = _placement_totals(selected[1])
             if request["window_end"] > request["window_start"]:
                 skies[key] = _RequestSky(location, request, inst)
             if key in skies and skies[key].windows:
                 blocks = {b: dict(target_id=key, object_name=key, ra_deg=request["ra_deg"], dec_deg=request["dec_deg"],
                                   band=b, seconds=request["exposure_seconds"], count=request["exposures_per_band"],
                                   boundary_temp=True) for b in request["bands"]}
-                # Evaluate cheap travel costs first. Later candidates cannot win
-                # once their setup/angle is strictly worse than a feasible plan.
+                # The best solution retains the exact branch-and-bound search. Allow a
+                # limited number of more expensive routes to find alternative boundaries.
                 def bound():
-                    return (math.inf, math.inf) if best is None else best[0][:2]
-                trials = _trials(slots, request, blocks, periods, scaffold, skies[key], schedule_end, inst, bound)
-                for route, proposed in trials:
+                    if best is not None and (alternatives_tested >= REVIEW_PROBE_LIMIT or
+                                             len(request["boundary_by_band"]) == len(request["bands"])):
+                        return best[0][:2]
+                    if len(shortlist) == MAX_REVIEW_ROUTES:
+                        return max(entry[0][:2] for entry in shortlist.values())
+                    return math.inf, math.inf
+                def review_routes():
+                    args = (slots, request, blocks, periods, scaffold, skies[key], schedule_end, inst)
+                    yield from _trials(*args, bound)
+                    if best is None or len(request["boundary_by_band"]) == len(request["bands"]):
+                        return
+                    # Compare a short-detour option even if its filter overhead excluded
+                    # it from the time-first shortlist. Cap the extra visibility simulations.
+                    def angle_bound():
+                        return least_detour[0][:2]
+                    yield from islice(_trials(*args, angle_bound, geometry_first=True), REVIEW_PROBE_LIMIT)
+
+                for route, proposed in review_routes():
                     tested += 1
+                    if best is not None and route > best[0][:2]:
+                        alternatives_tested += 1
                     # Keep approved shutter times when possible. Also try repacking a
                     # science suffix into only the explicitly released reservations.
                     rejection = None
@@ -494,11 +585,25 @@ def _search(periods, requests, profile, start, end, instrument, *, measure_gaps)
                         if not measure_gaps and not _visible_science(result[2], location, inst):
                             rejection = "shifted science visibility"
                             continue
-                        lowest = min(p["min_altitude_deg"] for p in result[1] if p["target_id"] == key)
+                        visits = [p for p in result[1] if p["target_id"] == key]
+                        lowest = min(p["min_altitude_deg"] for p in visits)
                         score = (round(route[0] + result[5], 7), route[1], -lowest, result[4],
                                  len(result[2]))
+                        binding = {band: visit["boundary"] for visit in visits for band in visit["bands"]}
+                        signature = tuple(binding[band] for band in request["bands"])
+                        if signature not in shortlist or score < shortlist[signature][0]:
+                            if len(shortlist) == MAX_REVIEW_ROUTES and signature not in shortlist:
+                                worst = max(shortlist, key=lambda sig: shortlist[sig][0])
+                                if score < shortlist[worst][0]:
+                                    del shortlist[worst]
+                            if len(shortlist) < MAX_REVIEW_ROUTES or signature in shortlist:
+                                shortlist[signature] = (score, _candidate(visits, binding, result, prior_totals))
+                        angle_score = (score[1], score[0], *score[2:])
+                        if least_detour is None or angle_score < least_detour[0]:
+                            least_detour = (angle_score, score, signature, _candidate(visits, binding, result, prior_totals))
                         if best is None or score < best[0]:
                             best = score, proposed, result
+                            winning_signature = signature
                         rejection = None
                         break
                     if rejection:
@@ -507,7 +612,21 @@ def _search(periods, requests, profile, start, end, instrument, *, measure_gaps)
                 reasons["no observable interval in request window"] += 1
             if best is None and not reasons:
                 reasons["no boundary fits within the request and allocation windows"] += 1
-            diagnostics.append(dict(target_id=key, evaluated=tested, rejected=dict(reasons)))
+            if least_detour:
+                _, score, signature, candidate = least_detour
+                if signature not in shortlist and len(shortlist) == MAX_REVIEW_ROUTES:
+                    alternatives = (sig for sig in shortlist if sig != winning_signature)
+                    del shortlist[max(alternatives, key=lambda sig: shortlist[sig][0])]
+                shortlist.setdefault(signature, (score, candidate))
+            candidates = []
+            for signature in sorted(shortlist, key=lambda sig: (sig != winning_signature, shortlist[sig][0])):
+                candidates.append(shortlist[signature][1])
+            if candidates:
+                nearest = min(candidates, key=lambda c: c["extra_slew_deg"])
+                for candidate in candidates:
+                    candidate["geometry_preferred"] = candidate is nearest
+            diagnostics.append(dict(target_id=key, placement="auto", evaluated=tested,
+                                    rejected=dict(reasons), candidates=candidates))
             if best is None:
                 unplaced.append(dict(target_id=key, reason="; ".join(sorted(reasons))))
             else:

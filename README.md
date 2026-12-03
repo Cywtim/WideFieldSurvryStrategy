@@ -31,7 +31,7 @@ survey-strategy --profile /path/to/wfst/project.json plan-night --night 2026-12-
   --wf-bands u r --dh-bands u g r --output-dir /path/to/new/trial
 ```
 
-Omit `--output-dir` for a new official night. Use `--temp ID` or `--spec requests.json` to include independent temporary visits. [WFST period workflow](skills/survey-strategy/references/utilities.md#wfst-science-periods)
+Omit `--output-dir` for a new official night. Each night considers enabled entries in the project recipe’s optional temporary-target catalog. Use `--temp ID` or `--spec requests.json` to add independent temporary visits. Temp placement defaults to `auto`. The trial reports feasible before/after choices using the neighboring commanded positions. [Agent review of placement](skills/survey-strategy/references/temporary-periods.md#automatic-placement-and-agent-review) [WFST period workflow](skills/survey-strategy/references/utilities.md#wfst-science-periods)
 
 For an indexed WFST night or an unpublished native schedule, `plan-periods` compares temporary visits at the boundaries of WF and DH periods. A trial contains its own period files and a comparison with the source night. [Independent temp periods](skills/survey-strategy/references/temporary-periods.md)
 

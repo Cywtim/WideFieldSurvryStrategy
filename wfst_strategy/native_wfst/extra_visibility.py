@@ -7,10 +7,11 @@ from astropy.time import TimeDelta
 
 
 class ExtraVisibility:
-    def __init__(self, limits, location):
+    def __init__(self, limits, location, target_limits=None):
         self.low, self.high = map(float, limits)
         if not -90 <= self.low < self.high <= 90:
             raise ValueError("EX altitude limits must be increasing degrees within [-90, 90]")
+        self.target_limits = target_limits or {}
         self.location = location
         self.omissions = []
 
@@ -60,7 +61,7 @@ class ExtraVisibility:
                         band=str(band),
                         group=group if kind == "group" else None,
                         targets=[entry[1] for entry in batch],
-                        limits_deg=[self.low, self.high],
+                        limits_deg=list(self.limits(omitted["violating_target"])),
                         mandatory=any(entry[3] for entry in batch),
                         **omitted
                     )
@@ -79,6 +80,9 @@ class ExtraVisibility:
                 )
         return sequence, now
 
+    def limits(self, name):
+        return self.target_limits.get(name, (self.low, self.high))
+
     def _violation(self, batch, opening, stop, overhead):
         ra, dec, times, labels = [], [], [], []
         elapsed = 0.0
@@ -91,14 +95,15 @@ class ExtraVisibility:
             elapsed += seconds + overhead
         samples = opening + TimeDelta(times, format="sec")
         if samples[-1] > stop:
-            return dict(reason="window", violating_target=labels[-1], utc=samples[-1].iso)
+            return dict(reason="window", violating_target=labels[-1], utc=samples[-1].iso, stop_utc=stop.iso)
         altitude = (
             SkyCoord(ra, dec, frame="icrs", unit="rad")
             .transform_to(AltAz(obstime=samples, location=self.location, pressure=0 * u.hPa))
             .alt.deg
         )
         # Report the member most distant from the permitted range.
-        distance = np.maximum(self.low - altitude, altitude - self.high)
+        low, high = np.transpose([self.limits(name) for name in labels])
+        distance = np.maximum(low - altitude, altitude - high)
         index = int(np.argmax(distance))
         if distance[index] > 0:
             return dict(

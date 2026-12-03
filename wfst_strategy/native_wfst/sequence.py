@@ -320,6 +320,7 @@ class SequenceWriter:
         alt_low=28,
         alt_up=80,
         extra_overhead=None,
+        period=None,
     ):
         for ent in cadence:
             if ent[0] is None:
@@ -329,6 +330,16 @@ class SequenceWriter:
                     ent[0] = None
                     continue
                 _, ra_c, dec_c, exp_c, name_c, dt_c, stop_c = ent
+                if self.extra_visibility is not None and name_c in self.extra_visibility.target_limits:
+                    overhead = delta_extra if extra_overhead is None else extra_overhead
+                    obs_seq, time_now = self.extra_visibility.emit(
+                        self, obs_seq, time_now, min(time_end, stop_c) if time_end is not None else stop_c,
+                        filter_id, {"extra_radec": [[ra_c], [dec_c]]}, [name_c], [exp_c], None,
+                        None, overhead, period,
+                    )
+                    nxt = time_now + dt_c
+                    ent[0] = nxt if nxt <= stop_c else None
+                    continue
                 altaz_c = AltAz(obstime=time_now, location=self.runtime.location)
                 alt_c = (
                     SkyCoord(ra_c, dec_c, frame="cirs", unit="rad").transform_to(altaz_c).alt.deg
@@ -769,6 +780,7 @@ class SequenceWriter:
                         delta_extra,
                         _te_sci,
                         extra_overhead=extra_overhead,
+                        period=period,
                     )
             if (
                 extra_radec_after
@@ -806,6 +818,7 @@ class SequenceWriter:
                     delta_extra,
                     _te_sci,
                     extra_overhead=extra_overhead,
+                    period=period,
                 )
         for i in range(len(obs_seq)):
             altaz_frame = AltAz(obstime=obs_seq[i][0], location=self.runtime.location)

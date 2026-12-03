@@ -75,6 +75,8 @@ class AutoSurvey:
         reserved_gaps=None,
         ex_alt_limits=None,
         wf_alt_limits=None,
+        optional_temp=(),
+        temp_alt_limits=None,
     ):
         self.runtime = runtime
         self.reserved_gaps = {}
@@ -94,14 +96,24 @@ class AutoSurvey:
                 raise ValueError("WF altitude limits must be increasing degrees within [-90, 90]")
         self.wf_omissions = []
         self.sequence = SequenceWriter(runtime, self.geometry)
+        self.optional_temp = {}
+        for target in optional_temp:
+            field = target["field_id"]
+            if field is not None and not 0 <= field < len(runtime.grid_dict):
+                raise ValueError(f"{target['target_id']}: field {field} is outside the WFST grid")
+            self.optional_temp[target["target_id"]] = dict(target, checks=[], bands={})
+        self.temp_alt_limits = temp_alt_limits if temp_alt_limits is not None else (28, 80)
+        target_limits = {name: self.temp_alt_limits for name in self.optional_temp}
         self.sequence.extra_visibility = (
-            ExtraVisibility(ex_alt_limits, runtime.location) if ex_alt_limits is not None else None
+            ExtraVisibility(ex_alt_limits, runtime.location, target_limits) if ex_alt_limits is not None else None
         )
         self.ex_omissions = (
             self.sequence.extra_visibility.omissions if ex_alt_limits is not None else []
         )
         self.catalog_groups = {}
         for i, name in enumerate(extra_name):
+            if name in self.optional_temp:
+                continue
             group = extra_group[i] if extra_group is not None else None
             key = (group, None) if group is not None else (None, i)
             self.catalog_groups.setdefault(key, []).append(str(name))
@@ -273,7 +285,8 @@ class AutoSurvey:
                 )
                 alt_arr = np.asarray(alt_arr)
                 stamp_arr = np.asarray(stamp_arr)
-                m = (alt_arr > alt_low) & (alt_arr < alt_up)
+                low, high = self.temp_alt_limits if name in self.optional_temp else (alt_low, alt_up)
+                m = (alt_arr > low) & (alt_arr < high)
                 if not m.any():
                     continue
                 w0 = Time(str(stamp_arr[m][0]), format="iso", scale="utc")
@@ -817,7 +830,9 @@ class AutoSurvey:
                 obstime=self.current_time - timedelta(hours=8), location=self.runtime.location
             )
             Alt_now = SkyCoord(ra, dec, frame="cirs", unit="rad").transform_to(altaz_frame).alt.deg
-            _alt_ok = Alt_now > 28 and Alt_now < 80
+            name = str(self.extra_name[i])
+            low, high = self.temp_alt_limits if name in self.optional_temp else (28, 80)
+            _alt_ok = low < Alt_now < high
             if not _alt_ok:
                 _w_all = getattr(self, "extra_when", None)
                 _is_after = bool(_w_all[i]) if _w_all is not None and i < len(_w_all) else False
@@ -832,18 +847,21 @@ class AutoSurvey:
                             iso=True,
                         )
                         _alt_f = np.asarray(_alt_f, dtype=float)
-                        if ((_alt_f > 28) & (_alt_f < 80)).any():
+                        if ((_alt_f > low) & (_alt_f < high)).any():
                             _alt_ok = True
                     except (ValueError, TypeError):
                         pass
-            if _alt_ok:
-                dist_gate = (
-                    self.extra_dist[i]
-                    if getattr(self, "extra_dist", None) is not None and i < len(self.extra_dist)
-                    else 1.5
+            dist_gate = self.extra_dist[i]
+            near = dist_gate is None or sep < dist_gate
+            if _alt_ok and near:
+                extra_temp.append(i)
+            if name in self.optional_temp:
+                self.optional_temp[name]["checks"].append(
+                    dict(period=int(self.period), wf_group=int(self.current_group),
+                         utc=(self.current_time - timedelta(hours=8)).iso, altitude_deg=float(Alt_now),
+                         altitude_ok=bool(_alt_ok), altitude_limits_deg=[low, high],
+                         separation_rad=float(sep), max_separation_rad=dist_gate, separation_ok=bool(near))
                 )
-                if dist_gate is None or sep < dist_gate:
-                    extra_temp.append(i)
         if getattr(self, "extra_group", None) is not None:
             selected = set(extra_temp)
             changed = True
@@ -858,6 +876,10 @@ class AutoSurvey:
                             selected.add(j)
                             changed = True
             extra_temp = sorted(selected)
+        for index in extra_temp:
+            target = self.optional_temp.get(str(self.extra_name[index]))
+            if target and target["checks"]:
+                target["checks"][-1]["selected"] = True
         return np.array(extra_temp)
 
     def one_step_over(self, exp):
@@ -1308,6 +1330,13 @@ class AutoSurvey:
         fig.savefig(self.img_path)
         plt.close(fig)
         self.period_files.append((Path(self.update_path), Path(self.img_path)))
+        for index, row in enumerate(exposures):
+            target = self.optional_temp.get(str(row[8]))
+            if target is not None and int(row[6]) == -1:
+                band = target["bands"].setdefault(str(row[3]), dict(status="scheduled", visits=[]))
+                band["visits"].append(dict(period=int(self.period), row=index,
+                                           object_name=str(frame.iloc[index]["0"]), jd=float(row[0].jd),
+                                           exposure_seconds=float(row[9])))
         self.completed.update((str(row[8]), str(row[3])) for row in exposures)
         self.period += 1
         self._apply_reserved_gap()
@@ -1389,6 +1418,40 @@ class AutoSurvey:
             names = [f"{name} in {band} ({count})" for (name, band), count in missing.items()]
             raise ValueError("Required EX exposures missing from the night: " + ", ".join(names))
         return 0
+
+    @staticmethod
+    def _failed_optional_gates(checks):
+        """Explain which preselection conditions failed across all tested science groups."""
+        if not checks:
+            return "no_candidate_period"
+        altitude = any(row["altitude_ok"] for row in checks)
+        proximity = any(row["separation_ok"] for row in checks)
+        if not altitude and not proximity:
+            return "altitude_and_proximity_gates"
+        if not altitude:
+            return "altitude_gate"
+        if not proximity:
+            return "proximity_gate"
+        return "altitude_and_proximity_never_coincided"
+
+    def optional_results(self):
+        """Report actual optional visits separately from science exposures at the same grid field."""
+        for name, target in self.optional_temp.items():
+            for band in self.wf_filters:
+                if band in target["bands"]:
+                    continue
+                omissions = [issue for issue in self.ex_omissions
+                             if name in issue["targets"] and issue["band"] == band]
+                if omissions:
+                    reason = omissions[0]["reason"]
+                elif any(check.get("selected") for check in target["checks"]):
+                    reason = "selected_but_no_exposure_written"
+                elif target.get("cadence_minutes") is not None:
+                    reason = "no_cadence_visit_in_band"
+                else:
+                    reason = self._failed_optional_gates(target["checks"])
+                target["bands"][band] = dict(status="omitted", reason=reason, evidence=omissions)
+        return list(self.optional_temp.values())
 
     def _apply_reserved_gap(self):
         seconds = self.reserved_gaps.get(self.period, 0)

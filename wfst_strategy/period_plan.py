@@ -18,7 +18,7 @@ from .planner import allocation_window
 REQUEST_FIELDS = {
     "target_id", "ra_deg", "dec_deg", "bands", "exposure_seconds", "exposures_per_band",
     "window_start", "window_end", "priority", "ordered", "allow_split", "max_gap_seconds",
-    "min_altitude_deg", "max_altitude_deg",
+    "min_altitude_deg", "max_altitude_deg", "placement", "boundary_by_band",
 }
 INSTRUMENT_FIELDS = {
     "readout_seconds", "slew_seconds", "slew_rate_deg_per_second", "filter_change_seconds",
@@ -42,10 +42,20 @@ def _settings(value, keys, name):
     return value
 
 
-def _requests(profile, targets, ids, specs):
+def _requests(profile, targets, ids, specs, *, allow_empty=False):
     if not isinstance(specs, list):
         raise ValueError("requests must be a list")
-    selected = [dict(_settings(row, REQUEST_FIELDS, "request")) for row in specs]
+    selected = []
+    nightly = {}
+    for row in specs:
+        row = dict(_settings(row, REQUEST_FIELDS, "request"))
+        target_id = row.get("target_id")
+        if target_id in ids and row.keys() <= {"target_id", "placement", "boundary_by_band"}:
+            if target_id in nightly:
+                raise ValueError(f"Duplicate nightly settings for {target_id!r}")
+            nightly[target_id] = row
+        else:
+            selected.append(row)
     for target_id in ids:
         matches = [t for t in targets if t["target_id"] == target_id and t.get("active", True)
                    and profile["programs"][t["program"]]["kind"].lower() == "temp"]
@@ -53,10 +63,16 @@ def _requests(profile, targets, ids, specs):
             raise ValueError(f"Expected one active temporary request with ID {target_id!r}")
         target = matches[0]
         effective = {**profile["programs"][target["program"]], **target, **target.get("recipe", {})}
-        selected.append({key: value for key, value in effective.items() if key in REQUEST_FIELDS and value != ""})
-    if not selected:
+        reusable = {key: value for key, value in effective.items()
+                    if key in REQUEST_FIELDS and key != "boundary_by_band" and value != ""}
+        selected.append({**reusable, **nightly.get(target_id, {})})
+    if not selected and not allow_empty:
         raise ValueError("Supply a request in --spec or select a registered request with --temp")
     for row in selected:
+        if not isinstance(row.get("target_id"), str) or not row["target_id"].strip():
+            raise ValueError("A temp request needs a target_id")
+        if row.setdefault("placement", "auto") != "auto":
+            raise ValueError("Temporary request placement must be 'auto'")
         config.check_window(row)
         row["priority"] = config.numeric(row.get("priority", 0), "priority", -1000000, 1000000, integer=True)
     if len({row["target_id"] for row in selected}) != len(selected):
@@ -125,7 +141,7 @@ def run_trial(args, profile, targets):
 
 
 def evaluate_period_plan(profile, targets, night, start, end, spec, temp_ids, directory, source,
-                         *, generated=False):
+                         *, generated=False, optional_temp=None, resolved_requests=None):
     _settings(spec, {"requests", "period_kinds", "science_bands", "instrument", "period_limits"}, "trial")
     defaults = _settings(profile.get("period_planning", {}), {"instrument", "period_limits"}, "period_planning")
     overrides = {**defaults.get("instrument", {}), **spec.get("instrument", {})}
@@ -137,15 +153,19 @@ def evaluate_period_plan(profile, targets, night, start, end, spec, temp_ids, di
     kinds = {int(key): value for key, value in _object(spec.get("period_kinds", {}), "period_kinds").items()}
     if any(not isinstance(v, str) or not v.strip() for v in kinds.values()):
         raise ValueError("Give each period a nonempty kind name")
-    requests = []
-    if temp_ids or spec.get("requests") or not generated:
-        requests = _requests(profile, targets, temp_ids, spec.get("requests", []))
+    requests = resolved_requests
+    if requests is None:
+        requests = _requests(profile, targets, temp_ids, spec.get("requests", []), allow_empty=generated)
     loaded = load_periods(directory, night, profile, targets, [r["target_id"] for r in requests],
-                          period_programs=kinds, generated=generated)
+                          period_programs=kinds, generated=generated, optional_temp=optional_temp)
     # Keep enough provenance to identify the exact operator-edited schedule used.
     source["full_night_sha256"] = sha256((directory / night.strftime("%y%m%d_daily_update.csv")).read_bytes()).hexdigest()
     source["index_sha256"] = sha256((directory / "index.csv").read_bytes()).hexdigest()
     _apply_period_rules(loaded["periods"], limits, bands)
+    for period in loaded["periods"]:
+        for row in period["rows"]:
+            if row.get("optional_temp_id"):
+                row["shutter_limits"] = limits.get("temp", {})
     if generated and loaded["removed"]:
         raise ValueError("A temporary request ID collides with a generated science target")
     result = schedule(loaded["periods"], requests, profile, start, end, instrument=instrument)
