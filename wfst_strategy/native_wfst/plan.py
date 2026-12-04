@@ -16,7 +16,9 @@ from ..location import earth_location
 from ..planner import allocation_window
 from ..publish_periods import publish
 from .native_inputs import prepare_inputs, rotation_snapshot
+from .optional_boundaries import ProjectBoundaries
 from .time_reference import terrestrial_time
+from .wf_balance import add_balance_projection
 
 
 def _run_science(work, profile_path, night, start, end, args, wf_bands, dh_bands, gaps, spec, explicit_ids):
@@ -126,18 +128,53 @@ def _generate(args, profile, targets):
             selected[2]["comparison.json"]["reservation_proposals"] = {
                 "source": initial_report["source"], "diagnostics": _jsonable(proposals)
             }
-        loaded, result, reports = selected
-        instrument = reports["trial-input.json"]["instrument"]
-        limits = reports["trial-input.json"]["period_limits"]
+        effective = selected[2]["trial-input.json"]
+        optional = ProjectBoundaries(profile, start, end, effective["instrument"], effective["period_limits"])
         ex_names = {t["log_name"] for t in targets if t.get("log_name") and
                     profile["programs"][t["program"]]["kind"] == "recurring"}
-        samples = []
-        for period in result["periods"]:
-            for row in period["rows"]:
-                kind = "EX" if row["object_name"] in ex_names else period["kind"]
-                samples.append((dict(id=period["id"], **limits.get(kind, {})), row))
-        issues = []
-        _visible_science(samples, earth_location(config.telescope_site(profile)), instrument, issues)
+        location = earth_location(config.telescope_site(profile))
+
+        def visibility_issues(candidate):
+            samples = []
+            for period in candidate[1]["periods"]:
+                for row in period["rows"]:
+                    kind = "EX" if row["object_name"] in ex_names else period["kind"]
+                    samples.append((dict(id=period["id"], **effective["period_limits"].get(kind, {})), row))
+            failures = []
+            _visible_science(samples, location, effective["instrument"], failures)
+            return failures
+
+        def fulfilled(candidate):
+            return sum(v["status"] in {"scheduled", "covered_by_science"}
+                       for target in candidate[2]["night-plan.json"]["optional_temp"] for v in target["bands"].values())
+
+        # Fill existing gaps, then buy only the marginal time required by remaining visible visits.
+        # Every accepted regeneration must improve coverage and pass full shutter checks.
+        optional.apply(selected)
+        iteration = 0
+        while extra := optional.apply(selected, measure=True):
+            plan = selected[2]["night-plan.json"]
+            gaps = dict(plan["reserved_boundary_seconds"])
+            trailing = plan["trailing_reserve_seconds"] + extra.pop(len(selected[0]["periods"]), 0)
+            for boundary, seconds in extra.items():
+                gaps[boundary] = gaps.get(boundary, 0) + seconds
+            if sum(gaps.values()) + trailing >= (end - start).total_seconds():
+                break
+            iteration += 1
+            try:
+                revised = candidate(work / f"optional-{iteration}", gaps, trailing)
+            except ValueError as exc:
+                selected[2]["comparison.json"]["optional_reservation_error"] = str(exc)
+                break
+            optional.apply(revised)
+            first_missing = {r["target_id"] for r in selected[1]["unplaced"]}
+            revised_missing = {r["target_id"] for r in revised[1]["unplaced"]}
+            if not revised_missing <= first_missing or fulfilled(revised) <= fulfilled(selected) or visibility_issues(revised):
+                break
+            selected = revised
+        loaded, result, reports = selected
+        add_balance_projection(profile, reports["night-plan.json"], result["periods"])
+        issues = visibility_issues(selected)
         comparison = reports["comparison.json"]
         comparison["visibility_violations"] = issues
         if issues:

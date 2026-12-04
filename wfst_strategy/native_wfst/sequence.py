@@ -1,6 +1,9 @@
 """Convert scheduled groups and independent pointings into shutter sequences."""
 
 import os
+import re
+from itertools import groupby
+
 import numpy as np
 import pandas as pd
 from scipy.spatial import KDTree
@@ -9,17 +12,18 @@ from astropy.time import Time, TimeDelta
 
 
 class SequenceWriter:
-    def __init__(self, runtime, geometry):
+    def __init__(self, runtime, geometry, wf_cadence=None):
         self.runtime = runtime
         self.geometry = geometry
+        self.wf_cadence = wf_cadence
+        self.command_alt_limits = None
 
     def local_to_utc(self, time0, deltatime=TimeDelta(8 * 60 * 60, format="sec")):
         return time0 - deltatime
 
-    def npy2csv(self, file_path, csv_path, hmsdms=False):
-        obs_seq = np.load(file_path, allow_pickle=True)
-        if len(obs_seq) == 0:
-            return
+    @staticmethod
+    def _native_table(rows, hmsdms=False):
+        obs_seq = np.array(rows, dtype=object, copy=True)
         for i in range(len(obs_seq)):
             obs_seq[i][0] = Time(obs_seq[i][0], format="jd")
             obs_seq[i][1] = obs_seq[i][1] / np.pi * 180
@@ -44,11 +48,38 @@ class SequenceWriter:
             else:
                 obs_seq[i][2] = f"{sign}{degrees}:{minutes}:{seconds}"
         obs_seq = obs_seq[:, [8, 0, 1, 2, 3, 9, 4, 11, 10, 5, 6, 7]]
-        np_to_csv = pd.DataFrame(data=obs_seq)
-        np_to_csv.to_csv(f"{file_path[:-4]}.csv")
+        return pd.DataFrame(data=obs_seq)
+
+    def npy2csv(self, file_path, csv_path, hmsdms=False):
+        rows = np.load(file_path, allow_pickle=True)
+        if len(rows) == 0:
+            return
+        self._native_table(rows, hmsdms).to_csv(f"{file_path[:-4]}.csv")
         df = pd.read_csv(f"{file_path[:-4]}.csv")
         df = df.drop(columns=["9", "10", "11"], axis=1)
         df.to_csv(csv_path)
+
+    def regular_wf_visits(self, rows):
+        """Read WF science identities from native rows, excluding extras with the same names."""
+        for row in rows:
+            if 0 <= int(row[6]) < self.runtime.wf_count:
+                match = re.fullmatch(r"WF(\d+)sci", str(row[8]))
+                if match:
+                    yield int(match[1]), str(row[3])
+
+    def _retained_pass_visits(self, rows, period):
+        """Predict which ordinary WF rows from a finished filter pass survive command checks."""
+        rows = [r for r in rows if 0 <= int(r[6]) < self.runtime.wf_count
+                and r[0] + TimeDelta(float(r[9]), format="sec") <= self.runtime.dawn_utc]
+        if rows and self.command_alt_limits is not None:
+            native = self._native_table(rows)
+            native.columns = native.columns.map(str)
+            native["1"] = [float(r[0].jd) for r in rows]
+            commands = self.geometry.sci_dither_new(native)
+            keep, _ = self.geometry.wide_command_mask(commands, [r[6] for r in rows],
+                                                     self.command_alt_limits, period)
+            rows = [r for r, ok in zip(rows, keep) if ok]
+        return self.regular_wf_visits(rows)
 
     def region_condition(self, condition_list):
         if len(condition_list) != 2:
@@ -228,12 +259,16 @@ class SequenceWriter:
         alt_low=None,
         alt_up=None,
         DW="WF",
+        selected_fields=None,
+        provisional=(),
     ):
         """Traverse a group in the telescope's alternating grid-row order."""
         if time_now > time_end:
             return obs_seq, time_now
         deep = DW == "DHugr"
         members = {int(tile) for tile in self.runtime.groups[id_now]}
+        if selected_fields is not None:
+            members.intersection_update(selected_fields)
         order = self.runtime.active
         center = self.runtime.grid_dict[self.runtime.centers[id_now]]
         if deep:
@@ -257,9 +292,13 @@ class SequenceWriter:
         )
         row_count = 0
         row_length = 0
-        for i, tile in enumerate(order):
-            if tile not in members:
-                continue
+        visits = [(i, tile) for i, tile in enumerate(order) if tile in members]
+        if not deep and self.wf_cadence is not None:
+            visits = self.wf_cadence.ranked_visits(visits, filter_id, provisional)
+        previous_index = -2
+        for i, tile in visits:
+            starts_row = i != previous_index + 1
+            previous_index = i
             if time_now > time_end:
                 break
             point = self.runtime.grid_dict[tile]
@@ -271,7 +310,7 @@ class SequenceWriter:
             altitude = sky.transform_to(frame).alt.deg
             if not alt_low <= altitude <= alt_up:
                 continue
-            if i == 0 or order[i - 1] not in members:
+            if starts_row:
                 row_count += 1
                 if row_count % 2 == 0 and row_length:
                     # The camera follows a snake path. Preserve increasing shutter times.
@@ -494,6 +533,7 @@ class SequenceWriter:
         group_overhead=30,
         group_usable_from=None,
         single_band_groups=None,
+        single_band_window_weight=None,
     ):
         if sci_log_folder is None:
             sci_log_folder = os.path.join(self.runtime.data, "sci_list")
@@ -501,6 +541,17 @@ class SequenceWriter:
         time_now = time_start + time_res
         order_list = np.sort(list(band_order.keys()))
         _single_done = set()
+        # Reserve the one-pass groups for their most time-sensitive filter. If
+        # that filter cannot execute, the following filters may still try.
+        provisional = set()
+        preferred_pass = {}
+        for group in single_band_groups or ():
+            weights = (single_band_window_weight or {}).get(int(group), {})
+            def band_priority(key):
+                band = band_order[key]
+                coverage = self.wf_cadence.group_priority(self.runtime.groups[group], [band]) if self.wf_cadence else ()
+                return weights.get(band, 0), coverage
+            preferred_pass[int(group)] = max(order_list, key=band_priority)
 
         def _emit_extra_block(
             obs_seq, time_now, filter_id, _blk, _alt_gate, _job, _obstime, _must=None, groups=None
@@ -636,6 +687,7 @@ class SequenceWriter:
             _ex_need_band > 0 and extra_must is not None and any((bool(x) for x in extra_must))
         )
         for key in order_list:
+            pass_start = len(obs_seq)
             filter_id = band_order[key]
             if _extra_reserved:
                 _idx_b = list(order_list).index(key)
@@ -674,9 +726,15 @@ class SequenceWriter:
                 _sorted = sorted(_sci, key=lambda g: _delay[int(g)])
                 if [int(x) for x in _sorted] != [int(x) for x in _sci]:
                     list_file[band_order[key]]["sci"] = _sorted
-            for id_now in list_file[band_order[key]]["sci"]:
-                if single_band_groups and int(id_now) in _single_done:
-                    continue
+            groups = [g for g in list_file[filter_id]["sci"]
+                      if g not in preferred_pass or (g not in _single_done and key >= preferred_pass[g])]
+            runs = [(g, None) for g in groups]
+            if self.wf_cadence is not None and all(g < self.runtime.wf_count for g in groups):
+                runs = []
+                # Preserve the native visibility order for groups that open later.
+                for _, available in groupby(groups, key=lambda g: _delay[g] if group_usable_from else 0):
+                    runs.extend(self.wf_cadence.pass_runs(list(available), self.runtime.groups, filter_id, provisional))
+            for id_now, selected_fields in runs:
                 if time_now.jd > _te_sci.jd:
                     break
                 time_now += TimeDelta(group_overhead, format="sec")
@@ -723,6 +781,8 @@ class SequenceWriter:
                         exp_time=exp_time,
                         band_region=band_sci_region,
                         moon_dist=moon_dist,
+                        selected_fields=selected_fields,
+                        provisional=provisional,
                     )
                     if (
                         single_band_groups
@@ -820,6 +880,8 @@ class SequenceWriter:
                     extra_overhead=extra_overhead,
                     period=period,
                 )
+            if self.wf_cadence is not None and self.wf_cadence.coverage_bands and key != order_list[-1]:
+                provisional.update(self._retained_pass_visits(obs_seq[pass_start:], period))
         for i in range(len(obs_seq)):
             altaz_frame = AltAz(obstime=obs_seq[i][0], location=self.runtime.location)
             Alt_now_tile = (

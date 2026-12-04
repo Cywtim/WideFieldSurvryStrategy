@@ -15,11 +15,13 @@ class NativeNightMapTests(unittest.TestCase):
             source = Path(folder) / "night.csv"
             output = source.with_suffix(".png")
             source.write_text(",Unnamed: 0,0,1,2,3,4,5,6\n"
-                              "0,0,A,2451545.5,23h00m00s,-05d30m00s,r,60,50\n"
-                              "1,1,B,2451545.4999,40.0,+7.5,u,42,50\n")
+                              "0,0,NEP-7,2451545.5,23h00m00s,-05d30m00s,r,60,50\n"
+                              "1,1,WF1088sci-1,2451545.4999,40.0,+7.5,u,42,50\n")
             profile = {"project": "WFST"}
             with patch("wfst_strategy.plot_native_night.render_daily_plan") as render:
-                render_native_night(source, output, date(2000, 1, 1), profile)
+                render_native_night(source, output, date(2000, 1, 1), profile,
+                                    targets=[{"program": "EX.NEP", "log_name": "NEP-7"},
+                                             {"program": "temp", "target_id": "WF1088sci-1"}])
             destination, draft, selected = render.call_args.args
             self.assertEqual((destination, selected), (output, profile))
             self.assertEqual((draft["night"], draft["status"]), ("2000-01-01", "Plan"))
@@ -29,4 +31,5 @@ class NativeNightMapTests(unittest.TestCase):
                 self.assertAlmostEqual(row["commanded_ra_deg"], ra)
                 self.assertAlmostEqual(row["commanded_dec_deg"], dec)
                 self.assertEqual(row["band"], band)
-            self.assertEqual(len(draft["exposures"]), 2)
+            # A bare grid command can be ordinary WF or a project temp at the same field.
+            self.assertEqual([row["program"] for row in draft["exposures"]], ["EX.NEP", None])

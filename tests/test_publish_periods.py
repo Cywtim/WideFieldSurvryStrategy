@@ -176,7 +176,7 @@ class TestNativeDelivery(unittest.TestCase):
 
     def test_optional_png_and_rollback(self):
         periods, _ = self.make_run(1)
-        def render(csv_path, png_path, night, profile):
+        def render(csv_path, png_path, night, profile, *, targets):
             self.assertEqual(csv_path.read_bytes(), self.final.read_bytes())
             png_path.write_bytes(self.png.read_bytes())
         call = Mock(side_effect=render)

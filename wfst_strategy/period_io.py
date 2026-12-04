@@ -18,7 +18,7 @@ from . import config
 from .history import observing_night
 from .location import earth_location
 from .plot_daily_plan import render_daily_plan
-from .plot_native_night import native_pointing
+from .plot_native_night import native_pointing, native_program, native_program_names
 from .publish_periods import COLUMNS, _iso, _read_csv, _utc_from_jd, native_exposure_matches
 
 
@@ -75,6 +75,11 @@ def load_periods(directory, night, profile, targets, temp_names, *, period_progr
     overrides = {int(k): v for k, v in (period_programs or {}).items()}
     temp_names = set(temp_names)
     optional_rows = _optional_visit_rows(directory, optional_temp)
+    grid_provenance = generated or optional_temp is not None or bool(optional_rows)
+    if not grid_provenance and (directory / "night-plan.json").is_file():
+        night_plan = json.loads((directory / "night-plan.json").read_text(encoding="utf-8"))
+        grid_provenance = "optional_temp" in night_plan
+    program_names = native_program_names(profile, targets)
     deep = {t["field_id"]: t for t in targets if t["program"] == "DH" and t.get("log_name")}
     catalog = {t["log_name"]: t["program"].split(".")[0] for t in targets if t.get("log_name")}
     manifest = config.table(directory / "index.csv", (
@@ -120,6 +125,10 @@ def load_periods(directory, night, profile, targets, temp_names, *, period_progr
                 if (name, band) != (f[0], f[4]):
                     raise ValueError(f"Project temp metadata differs from the command in period {number}, row {i - used - 1}")
                 row["optional_temp_id"] = target_id
+            if optional or f[0] in temp_names or overrides.get(number, entry.get("kind")) == "temp":
+                row["program"] = "temp"
+            else:
+                row["program"] = native_program(f[0], program_names, grid_provenance=grid_provenance)
             source_rows.append(row)
             if row.get("optional_temp_id") in temp_names or f[0] in temp_names:
                 removed.append(row)
@@ -202,15 +211,42 @@ def _csv(path, data):
         writer.writerows(data)
 
 
-def _plot(path, rows, night_label, profile, *, empty_interval=None, status="Trial"):
+def _plot(path, periods, night_label, profile, *, empty_interval=None, status="Trial"):
+    rows = [row for period in periods for row in period["rows"]]
     starts = [r["start"] for r in rows]
     stops = [r["start"] + timedelta(seconds=r["seconds"]) for r in rows]
     start, stop = (min(starts), max(stops)) if rows else empty_interval
     draft = dict(project=profile["project"], night=night_label, status=status,
                  start_utc=_iso(start), end_utc=_iso(stop),
-                 exposures=[dict(commanded_ra_deg=r["ra_deg"], commanded_dec_deg=r["dec_deg"], band=r["band"])
-                            for r in rows])
+                 exposures=[dict(commanded_ra_deg=r["ra_deg"], commanded_dec_deg=r["dec_deg"], band=r["band"],
+                                 program="temp" if p["kind"] == "temp" else r.get("program"))
+                            for p in periods for r in p["rows"]])
     render_daily_plan(path, draft, profile)
+
+
+def plot_period_maps(directory, periods, night, profile, *, status="Trial"):
+    """Plot temp blocks with the WF or DH period closest in shutter time."""
+    hosts = [i for i, period in enumerate(periods) if period["kind"] in {"WF", "DH"}]
+    groups = {i: [i] for i, period in enumerate(periods) if period["kind"] != "temp"}
+    for i, period in enumerate(periods):
+        if period["kind"] != "temp" or not hosts:
+            continue
+        # Measure the idle time between the two blocks. Prefer the following host on a tie.
+        def gap(host):
+            first, second = sorted((i, host))
+            last_row = periods[first]["rows"][-1]
+            close = last_row["start"] + timedelta(seconds=last_row["seconds"])
+            return periods[second]["rows"][0]["start"] - close, host < i
+
+        groups[min(hosts, key=gap)].append(i)
+
+    tag = night.strftime("%y%m%d")
+    for host, members in groups.items():
+        label = f"{night} · Period {host} · {periods[host]['kind']}"
+        if len(members) > 1:
+            label += " + temp " + ", ".join(str(i) for i in members if i != host)
+        path = directory / f"obs_seq2layer_{tag}_{host}.png"
+        _plot(path, [periods[i] for i in sorted(members)], label, profile, status=status)
 
 
 def write_trial(directory, night, profile, loaded, result, *, reports=None, plot_status="Trial"):
@@ -253,11 +289,11 @@ def write_trial(directory, night, profile, loaded, result, *, reports=None, plot
                 stop = segment[-1]["start"] + timedelta(seconds=segment[-1]["seconds"])
                 index.writerow((i, name, len(segment), _iso(segment[0]["start"]), _iso(stop),
                                 first, len(merged), period["kind"], segment[0].get("source_period", "")))
-                _plot(stage / f"obs_seq2layer_{tag}_{i}.png", segment, f"{night} · Period {i} · {period['kind']}", profile, status=plot_status)
+        plot_period_maps(stage, periods, night, profile, status=plot_status)
         _csv(stage / f"{tag}_daily_update.csv", merged)
         original = loaded["original_periods"]
         source_interval = original[0]["rows"][0]["start"], original[-1]["rows"][-1]["end"]
-        _plot(stage / f"{tag}_daily_update.png", rows, str(night), profile, empty_interval=source_interval, status=plot_status)
+        _plot(stage / f"{tag}_daily_update.png", periods, str(night), profile, empty_interval=source_interval, status=plot_status)
         for name, value in reports.items():
             (stage / name).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                                       encoding="utf-8")

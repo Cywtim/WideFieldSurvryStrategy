@@ -1,7 +1,7 @@
 """Round-trip native science provenance through separate period-boundary trials."""
 
 import csv
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -63,7 +63,10 @@ class PeriodIOTests(unittest.TestCase):
                    side_effect=lambda path, draft, profile: path.write_bytes(b"plot")) as render:
             out = write_trial(self.root / "obs/trials/EP", self.night, self.profile, loaded, result,
                               reports={"comparison.json": {"baseline": 3}})
-        self.assertEqual(render.call_count, 3)
+        maps = {call.args[0].name: [e["program"] for e in call.args[1]["exposures"]]
+                for call in render.call_args_list}
+        self.assertEqual(maps, {"obs_seq2layer_261203_1.png": ["temp", "DH"],
+                                "261203_daily_update.png": ["temp", "DH"]})
         self.assertEqual(original, {p.name: p.read_bytes() for p in self.source.iterdir()})
         reread = load_periods(out, self.night, self.profile, self.targets, [])
         self.assertEqual([p["kind"] for p in reread["periods"]], ["temp", "DH"])
@@ -75,6 +78,77 @@ class PeriodIOTests(unittest.TestCase):
         self.assertNotEqual(row["final_native"][6], self.final[1][6])
         self.assertEqual(row["raw_native"][2:4], tuple(self.rows[1][2:4]))
         self.assertNotEqual(row["raw_native"][6], row["final_native"][6])
+
+    def test_plot_labels_separate_optional_and_science_commands_with_identical_names(self):
+        names = ["WF1088sci-1", "WF1088sci-1", "M31", "WF851sci-M31", "NEP-4"]
+        rows = [[name, str(2461378.002 + i / 1000), "46", "16", "u", "30", "45"]
+                for i, name in enumerate(names)]
+        for filename in (self.final_name, self.source_name):
+            self.write(filename, rows)
+        (self.source / "index.csv").write_text(
+            "period,filename,exposures,merged_first_data_row,merged_last_data_row,kind\n"
+            f"0,{self.source_name},5,1,5,WF\n")
+        profile = dict(self.profile, programs={"EX.M31": {}, "EX.NEP": {}, "WF": {}})
+        targets = [{"log_name": "WF851sci-M31", "program": "EX.M31"},
+                   {"log_name": "NEP-4", "program": "EX.NEP"},
+                   {"target_id": "WF1088sci-1", "program": "temp"},
+                   {"target_id": "NEP-4", "program": "temp"}]
+        optional = [{"target_id": "WF1088sci",
+                     "bands": {"u": {"visits": [{"period": 0, "row": 1, "object_name": names[1]}]}}}]
+        loaded = load_periods(self.source, self.night, profile, targets, [], optional_temp=optional)
+        with patch("wfst_strategy.period_io.render_daily_plan") as render:
+            write_trial(self.root / "output", self.night, profile, loaded, {"periods": loaded["periods"]})
+        for call in render.call_args_list:
+            self.assertEqual([e["program"] for e in call.args[1]["exposures"]],
+                             ["WF", "temp", "EX.M31", "EX.M31", "EX.NEP"])
+
+    def test_temp_maps_use_nearest_shutter_boundary_and_keep_period_numbers(self):
+        from wfst_strategy.period_io import plot_period_maps
+
+        start = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+
+        def exposure(program, minute):
+            opened = start + timedelta(minutes=minute)
+            return dict(start=opened, end=opened + timedelta(minutes=1), seconds=60, program=program)
+
+        periods = [
+            dict(kind="temp", rows=[exposure("temp", 0)]),
+            dict(kind="EX", rows=[exposure("EX.NEP", 10)]),
+            dict(kind="WF", rows=[exposure("WF", 20), exposure("temp", 24)]),
+            dict(kind="temp", rows=[exposure("temp", 26)]),
+            # This multi-exposure period is 19 minutes from each host.
+            dict(kind="temp", rows=[exposure("temp", 44), exposure("temp", 45)]),
+            dict(kind="temp", rows=[exposure("temp", 60)]),
+            dict(kind="DH", rows=[exposure("DH", 65)]),
+            dict(kind="temp", rows=[exposure("temp", 80)]),
+        ]
+        with patch("wfst_strategy.period_io._plot") as plot:
+            plot_period_maps(self.root, periods, self.night, self.profile, status="Scheduled")
+        expected = {1: [1], 2: [0, 2, 3], 6: [4, 5, 6, 7]}
+        self.assertEqual(len(plot.call_args_list), len(expected))
+        for call in plot.call_args_list:
+            path, grouped, *_ = call.args
+            host = int(path.stem.split("_")[-1])
+            self.assertEqual(path, self.root / f"obs_seq2layer_261203_{host}.png")
+            self.assertEqual(grouped, [periods[i] for i in expected.pop(host)])
+            self.assertEqual(call.kwargs["status"], "Scheduled")
+        self.assertFalse(expected)
+
+    def test_standalone_temp_without_wf_or_dh_appears_only_on_full_night_map(self):
+        rows = [["M31", *r[1:]] for r in self.rows]
+        for filename in (self.source_name, self.final_name):
+            self.write(filename, rows)
+        loaded = load_periods(self.source, self.night, self.profile, [dict(program="EX.M31", log_name="M31")], [])
+        ex, = loaded["periods"]
+        visit = dict(target_id="EP", object_name="EP", program="temp", band="r",
+                     ra_deg=30., dec_deg=10., seconds=30, start=ex["rows"][-1]["end"])
+        temp = dict(kind="temp", rows=[visit])
+        with patch("wfst_strategy.period_io.render_daily_plan") as render:
+            write_trial(self.root / "ex-only", self.night, self.profile, loaded, {"periods": [ex, temp]})
+        maps = {call.args[0].name: [e["program"] for e in call.args[1]["exposures"]]
+                for call in render.call_args_list}
+        self.assertEqual(maps, {"obs_seq2layer_261203_0.png": ["EX.M31"] * 3,
+                                "261203_daily_update.png": ["EX.M31"] * 3 + ["temp"]})
 
     def test_unplaced_temp_only_trial_has_an_empty_list_and_report(self):
         loaded = load_periods(self.source, self.night, self.profile, self.targets,

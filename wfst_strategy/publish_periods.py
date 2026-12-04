@@ -260,7 +260,8 @@ def publish(profile, targets, night, full_csv, full_png, period_csvs, period_png
         _write_index(stage, stage / (full_stem + ".csv"), csvs, night, profile, targets)
         if full_png is None:
             from .plot_native_night import render_native_night
-            render_native_night(stage / (full_stem + ".csv"), stage / (full_stem + ".png"), night, profile)
+            render_native_night(stage / (full_stem + ".csv"), stage / (full_stem + ".png"), night, profile,
+                                targets=targets)
         _commit(directory, stage, images, replace)
     return directory
 

@@ -186,6 +186,7 @@ def load(path):
         check_window(target)
         targets.append(target)
     profile["_root"] = path.parent
+    profile["_profile_path"] = path
     reference = daily_plot_reference(profile)
     if reference is not None and not reference.is_file():
         raise ValueError(f"Missing daily_plot_reference: {reference}")

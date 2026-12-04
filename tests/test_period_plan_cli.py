@@ -112,7 +112,9 @@ class PeriodPlanCliTests(unittest.TestCase):
         self.assertTrue(all(0 <= (b-a).total_seconds() <= 20 for a, b in zip(closes, opens[1:])))
         with (out / "index.csv").open() as stream:
             self.assertEqual([r["kind"] for r in csv.DictReader(stream)], ["WF", "DH", "temp"])
-        self.assertTrue((out / "obs_seq2layer_261203_2.png").is_file())
+        self.assertEqual({p.name for p in out.glob("obs_seq2layer_*.png")},
+                         {"obs_seq2layer_261203_0.png", "obs_seq2layer_261203_1.png"})
+        self.assertTrue((out / "obs_seq2layer_261203_update_2.csv").is_file())
         self.assertEqual(original, {p.name: p.read_bytes() for p in self.obs.iterdir()})
         self.assertIn("outside the input schedule", self.plan(self.obs, "--period-dir", self.obs, ok=False).stderr)
 

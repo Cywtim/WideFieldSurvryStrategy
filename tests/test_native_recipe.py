@@ -93,13 +93,24 @@ class NativeRecipeTest(unittest.TestCase):
         self.assertEqual(dec3["extra_id"][2], 2250)
         self.assertEqual(dec3["extra_id"][3], [math.radians(30), math.radians(-12)])
         self.assertEqual(dec3["optional_temp"], [
-            {"target_id": "field", "field_id": 2250, "exposure_seconds": 30},
-            {"target_id": "coords", "field_id": None, "exposure_seconds": 30},
+            {"target_id": "field", "field_id": 2250, "exposure_seconds": 30, "legacy_group": 8},
+            {"target_id": "coords", "field_id": None, "exposure_seconds": 30, "legacy_group": 8},
         ])
+        with (root / "optional.csv").open(newline="") as stream:
+            active_rows = list(csv.DictReader(stream))
+        active_rows[1]["placement"] = "before"
+        with (root / "optional.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(active_rows)
+        mixed = build_options(self.profile, "2026-12-03")
+        self.assertEqual(mixed["extra_name"], ["repeat", "repeat"])
+        self.assertEqual([t["native_deferral"] for t in mixed["optional_temp"]], ["mixed_group_placement"] * 2)
         promoted = build_options(self.profile, "2026-12-03", explicit_temp_ids=["coords"])
         self.assertEqual(promoted["extra_name"], ["repeat", "repeat", "field"])
         following_night = build_options(self.profile, "2026-12-04")
-        self.assertEqual(following_night["extra_name"], ["repeat", "repeat", "coords", "future"])
+        self.assertEqual(following_night["extra_name"], ["repeat", "repeat"])
+        self.assertEqual([t["target_id"] for t in following_night["optional_temp"]], ["coords", "future"])
 
     def test_optional_selection_reasons_distinguish_gates_and_failed_visits(self):
         from wfst_strategy.native_wfst.scheduler import AutoSurvey

@@ -9,6 +9,16 @@ from zoneinfo import ZoneInfo
 from .config import daily_plot_reference
 
 
+# Label, marker, color and area (pt²) for commanded centers on the WFST reference map.
+_PROGRAM_STYLES = {
+    "WF": ("WF", "s", "#326e9b", 9),
+    "DH": ("DH", "^", "#ae491c", 24),
+    "EX.NEP": ("NEP", "o", "#14394a", 40),
+    "EX.M31": ("M31", "D", "#71502b", 36),
+    "temp": ("temp", "*", "#247767", 95),
+}
+
+
 def _map_lon(ra_deg):
     """Display longitude in degrees, centered on 18 hours of right ascension."""
     return (270 - ra_deg + 180) % 360 - 180
@@ -108,6 +118,29 @@ def _draw_reference_fields(ax, exposures, reference):
                s=5, color="yellow", alpha=0.2, zorder=4)
 
 
+def _draw_program_markers(ax, exposures):
+    """Overlay one marker per program and commanded position; legend counts exposures."""
+    import numpy as np
+
+    positions = defaultdict(set)
+    counts = Counter()
+    for row in exposures:
+        program = row.get("program")
+        if program in _PROGRAM_STYLES:
+            positions[program].add((row["commanded_ra_deg"] % 360, row["commanded_dec_deg"]))
+            counts[program] += 1
+
+    handles = []
+    for program, (label, marker, color, size) in _PROGRAM_STYLES.items():
+        if counts[program]:
+            ra, dec = np.asarray(sorted(positions[program])).T
+            handles.append(ax.scatter(np.deg2rad(_map_lon(ra)), np.deg2rad(dec),
+                                      marker=marker, s=size, facecolors="none",
+                                      edgecolors=color, linewidths=0.8, zorder=5,
+                                      label=f"{label} ({counts[program]})"))
+    return handles
+
+
 def _draw_centers(ax, fields, counts):
     """Draw portable, filter-colored centers when no field reference is configured."""
     import numpy as np
@@ -157,8 +190,10 @@ def render_daily_plan(path, draft, profile):
         fields[(row["commanded_ra_deg"] % 360, row["commanded_dec_deg"])].add(row["band"])
 
     reference = daily_plot_reference(profile)
-    legend_columns = min(5, len(counts) + 1)
-    footer = 0.7 if reference else 0.77 + 0.25 * math.ceil((len(counts) + 1) / legend_columns)
+    entries = (len({r["program"] for r in exposures if r.get("program") in _PROGRAM_STYLES})
+               if reference else len(counts) + 1)
+    legend_columns = max(1, min(5, entries))
+    footer = 0.77 + 0.25 * math.ceil(entries / legend_columns) if entries else 0.7
     height = 4.85 + footer
     fig = Figure(figsize=(9.0, height), facecolor="white")
     FigureCanvasAgg(fig)
@@ -166,10 +201,13 @@ def render_daily_plan(path, draft, profile):
     fig.subplots_adjust(left=0.09, right=0.95, top=1 - 0.99 / height, bottom=footer / height)
     if reference:
         _draw_reference_fields(ax, exposures, reference)
+        handles = _draw_program_markers(ax, exposures)
     else:
         handles = _draw_centers(ax, fields, counts)
+    if handles:
         fig.legend(handles=handles, loc="lower center", ncol=legend_columns, frameon=False,
-                   fontsize=9, columnspacing=1.3, bbox_to_anchor=(0.5, 0.01))
+                   fontsize=9, columnspacing=1.3, bbox_to_anchor=(0.5, 0.01),
+                   markerscale=1.25 if reference else 1)
 
     lon_ticks = np.arange(-150, 151, 30)
     ax.set_xticks(np.deg2rad(lon_ticks))

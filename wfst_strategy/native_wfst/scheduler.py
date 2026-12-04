@@ -21,7 +21,28 @@ RA_RANGE = None
 REPEAT_POWER = 2
 REPEAT_YESTERDAY_BOOST = 4.0
 REPEAT_FLOOR = 0.02
+MONTHLY_RECENCY_WEIGHT = 0.2
 PERIOD_HOURS = 1.2
+
+
+def _monthly_group_priorities(balance, filters):
+    """Rank groups by the expected change in their rolling inter-filter coverage range."""
+    if balance is None:
+        return None
+    selected = [band for band in filters if band in balance["bands"]]
+    if not selected:
+        return None
+
+    priorities = {}
+    for group, coverage in balance["group_coverage"].items():
+        after = [value + (1 if band in selected else 0) for band, value in coverage.items()]
+        current_range = max(coverage.values()) - min(coverage.values())
+        range_reduction = current_range - (max(after) - min(after))
+        mean_coverage = sum(coverage.values()) / len(coverage)
+        # A full visit reducing the spread by one has triple the weight of a neutral visit.
+        # Prefer less-observed groups when the expected reduction is comparable.
+        priorities[int(group)] = 3 ** range_reduction / (1 + mean_coverage) ** 0.25
+    return priorities
 
 
 class AutoSurvey:
@@ -77,6 +98,8 @@ class AutoSurvey:
         wf_alt_limits=None,
         optional_temp=(),
         temp_alt_limits=None,
+        wf_balance=None,
+        wf_cadence=None,
     ):
         self.runtime = runtime
         self.reserved_gaps = {}
@@ -95,7 +118,8 @@ class AutoSurvey:
             if not -90 <= low < high <= 90:
                 raise ValueError("WF altitude limits must be increasing degrees within [-90, 90]")
         self.wf_omissions = []
-        self.sequence = SequenceWriter(runtime, self.geometry)
+        self.sequence = SequenceWriter(runtime, self.geometry, wf_cadence)
+        self.sequence.command_alt_limits = self.wf_alt_limits
         self.optional_temp = {}
         for target in optional_temp:
             field = target["field_id"]
@@ -125,6 +149,25 @@ class AutoSurvey:
         self.id_centers_DH = runtime.centers[runtime.wf_count :]
         self.dh_filters = tuple(dh_filters or ())
         self.wf_filters = tuple(band_order.values())
+        self.wf_group_cadence = {}
+        self.wf_pass_size = {}
+        self.wf_window_weight = {}
+        if wf_cadence is not None:
+            for group in range(runtime.wf_count):
+                visits = [(field, band) for field in runtime.groups[group] for band in self.wf_filters]
+                ranks = [wf_cadence.status(field, band)[1] for field, band in visits]
+                repeated = sum(rank > 0 and wf_cadence.spatial_repeat(field, band)
+                               for (field, band), rank in zip(visits, ranks))
+                by_band = {b: wf_cadence.window_weight(runtime.groups[group], b) for b in self.wf_filters}
+                self.wf_window_weight[group] = by_band
+                # Finite-window visits will expire. Count the actual opportunities so an
+                # arbitrarily large overdue backlog does not mask an entire due group.
+                # A repeated field in another band loses half a within-tier point.
+                # A full priority step and the separate window weights still take precedence.
+                mean_rank = (sum(ranks) - 0.5 * repeated) / len(ranks) if ranks else 0
+                self.wf_group_cadence[group] = sum(by_band.values()) + mean_rank
+                self.wf_pass_size[group] = sum(rank > 0 for rank in ranks) / len(self.wf_filters)
+        self.wf_monthly_priority = _monthly_group_priorities(wf_balance, self.wf_filters)
         self.wf_exp_time = float(wf_exp_time)
         self.completed = Counter()
         if log_folder is None:
@@ -386,7 +429,7 @@ class AutoSurvey:
             return (current_moon_ability, current_moon)
 
     def group_repeatability(self, current_group, logtime=4):
-        """Downweight recent group coverage, with the strongest penalty for the previous night."""
+        """Combine the active WF coverage policy with the preceding nights of group history."""
         bands = tuple(self.band_order.values())
         key = (bands, logtime)
         if key not in self._group_history:
@@ -406,7 +449,12 @@ class AutoSurvey:
         weights[0] *= REPEAT_YESTERDAY_BOOST
         weighted = float(np.dot(row, weights))
         fraction = max(weights.sum() - weighted, 0.0) / weights.sum()
-        return max(REPEAT_FLOOR, fraction**REPEAT_POWER), row
+        recent = max(REPEAT_FLOOR, fraction**REPEAT_POWER)
+        if self.wf_monthly_priority is None or int(current_group) not in self.wf_monthly_priority:
+            return recent, row
+        # A recent visit can reduce the monthly priority by at most 20%.
+        recent_factor = 1 - MONTHLY_RECENCY_WEIGHT * (1 - recent)
+        return self.wf_monthly_priority[int(current_group)] * recent_factor, row
 
     def group_ra_ability(self, current_group, ra_range=None):
         if ra_range is None:
@@ -446,7 +494,7 @@ class AutoSurvey:
             res = (alt_upper - self.current_alt) / np.abs(self.current_alt_tend)
         return res
 
-    def _group_score(self, group, time, alt_lower=35, alt_upper=None):
+    def _group_score(self, group, time, alt_lower=35, alt_upper=None, *, use_cadence=True):
         if alt_upper is None:
             alt_upper = getattr(self, "alt_upper_sci", 70)
         alt_ability, alt, alt_tend = self.group_alt_ability(
@@ -456,7 +504,8 @@ class AutoSurvey:
         repeat_ability, _ = self.group_repeatability(group)
         ra_ability = self.group_ra_ability(group)[0]
         visit = self.visited[group]
-        ability = alt_ability * moon_ability * repeat_ability * ra_ability * visit
+        cadence = getattr(self, "wf_group_cadence", {}).get(group, 1) if use_cadence else 1
+        ability = alt_ability * moon_ability * repeat_ability * ra_ability * visit * cadence
         if ability > 0.0 and self._group_schedulable(group, time) == 0:
             ability = 0.0
             alt_ability = 0.0
@@ -606,7 +655,10 @@ class AutoSurvey:
                 continue
             if prof["usable_min"] <= 0:
                 continue
-            T1 = len(self.set_2layer.get(g, [])) * (exp + 17) / 60.0
+            fields_per_pass = getattr(self, "wf_pass_size", {}).get(g, len(self.set_2layer.get(g, [])))
+            if fields_per_pass == 0:
+                continue
+            T1 = fields_per_pass * (exp + 17) / 60.0
             if prof["usable_min"] < T1:
                 continue
             if prof["delay_min"] > float(getattr(self, "lookahead_max_delay", 30)):
@@ -614,7 +666,9 @@ class AutoSurvey:
             mab, _moon = self.group_moon_ability(g, start_time)
             rab, _ = self.group_repeatability(g)
             ability = 0.5 * mab * rab * self.visited[g] * min(1.0, prof["usable_min"] / (2 * T1))
-            out.append((g, float(ability), prof))
+            ability *= getattr(self, "wf_group_cadence", {}).get(g, 1)
+            if ability > 0:
+                out.append((g, float(ability), prof))
         quota = getattr(self, "single_band_per_night", 1)
         used = getattr(self, "_sb_tonight", 0)
         if quota is not None:
@@ -623,8 +677,12 @@ class AutoSurvey:
                 return []
         else:
             left = max_n
+        # A deferred group gets its first feasible filter during sequence generation.
+        # Use the regular groups' filter set to estimate its potential coverage gain.
         out.sort(
             key=lambda x: (
+                tuple(-v for v in self._wf_group_priority(x[0])),
+                -x[1] if self.wf_monthly_priority is not None else 0,
                 -self._sb_last_pick_days(x[0]),
                 -self._days_since_cover(x[0]),
                 x[2]["delay_min"],
@@ -711,17 +769,22 @@ class AutoSurvey:
         ra_h = float(self.group_ra[group]) * 12.0 / np.pi
         return (lst - ra_h + 12.0) % 24.0 - 12.0
 
-    def _sweep_pick(self, groups, abilities, time):
+    def _wf_group_priority(self, group):
+        cadence = getattr(getattr(self, "sequence", None), "wf_cadence", None)
+        return cadence.group_priority(self.runtime.groups[group], self.wf_filters) if cadence else ()
+
+    def _sweep_pick(self, groups, abilities, time, *, science=True):
         """Choose by score within progressively wider windows ahead of the hour-angle cursor."""
-        if not getattr(self, "sweep_mode", False):
-            return int(np.argmax(abilities))
+        def pick(indices):
+            if not science:
+                return max(indices, key=lambda i: abilities[i])
+            return max(indices, key=lambda i: (self._wf_group_priority(groups[i]), abilities[i]))
+
         if len(groups) == 0:
             return 0
-        ab = np.array(abilities, dtype=float)
+        if not getattr(self, "sweep_mode", False):
+            return pick(range(len(groups)))
         H = np.array([self._sweep_hourangle(g, time) for g in groups])
-
-        def pick(pos_idx):
-            return int(pos_idx[int(np.argmax(ab[pos_idx]))])
 
         jump = False
         if self.sweep_cursor_group is None:
@@ -769,7 +832,7 @@ class AutoSurvey:
         if len(glist):
             self.sweep_cursor_group = glist[-1]
 
-    def initial_group(self, start_time, end_time):
+    def initial_group(self, start_time, end_time, *, only_extra=False):
         start_time = Time(start_time, format="iso", scale="utc")
         end_time = Time(end_time, format="iso", scale="utc")
         self.current_time = start_time
@@ -784,7 +847,8 @@ class AutoSurvey:
         groups = []
         for i in range(self.runtime.wf_count):
             ability, alt_ability, alt, alt_tend, moon_ability, moon, repeat_ability = (
-                self._group_score(i, start_time, alt_lower=getattr(self, "alt_lower_sci", 36))
+                self._group_score(i, start_time, alt_lower=getattr(self, "alt_lower_sci", 36),
+                                  use_cadence=not only_extra)
             )
             if ability > 0.0:
                 groups.append(i)
@@ -796,7 +860,7 @@ class AutoSurvey:
                 initial_ability.append(ability)
         if len(initial_ability) == 0:
             return np.array([])
-        index = self._sweep_pick(groups, initial_ability, start_time)
+        index = self._sweep_pick(groups, initial_ability, start_time, science=not only_extra)
         self.current_group = groups[index]
         self.current_alt = alt_list[index]
         self.current_alt_tend = alt_tend_list[index]
@@ -891,15 +955,18 @@ class AutoSurvey:
             self.current_res_time = min(remaining, self.period_hours)
         overhead = 17 if short_period or clipped else 20
         while self.current_res_time >= 0:
-            hours = len(self.set_2layer[self.current_group]) * (exp + overhead) / 3600
+            field_count = self.wf_pass_size.get(self.current_group, len(self.set_2layer[self.current_group]))
+            hours = field_count * (exp + overhead) / 3600
             self.current_res_time -= hours
             best = None
             for group in self.nearby_group(self.current_group):
                 if group >= self.runtime.wf_count or group in self.group_list:
                     continue
                 score, _, altitude, trend, _, _, _ = self._group_score(group, self.current_time)
-                if score > 0 and (best is None or score > best[0]):
-                    best = score, group, altitude, trend
+                if score > 0:
+                    key = self._wf_group_priority(group), score
+                    if best is None or key > best[0]:
+                        best = key, group, altitude, trend
             if best is None:
                 break
             _, self.current_group, self.current_alt, self.current_alt_tend = best
@@ -926,7 +993,7 @@ class AutoSurvey:
             _cap = Time(float(time_start.jd) + float(_pmax) / 24.0, format="jd")
             if float(_cap.jd) < float(time_end.jd):
                 time_end = _cap
-        self.initial_group(self.current_time, self.end_time)
+        self.initial_group(self.current_time, self.end_time, only_extra=only_extra)
         if only_extra:
             new_l = np.array([], dtype=int)
             self.group_list = []
@@ -950,7 +1017,7 @@ class AutoSurvey:
                 int(g) for g, _a, _p in getattr(self, "deferred_groups", []) if int(g) not in _have
             ]
         )
-        self.single_band_ids = [int(g) for g, _a, _p in getattr(self, "deferred_groups", [])]
+        self.single_band_ids = _def
         if _def:
             new_l = np.array(list(np.atleast_1d(new_l)) + _def)
         band_order = self.band_order
@@ -1072,7 +1139,8 @@ class AutoSurvey:
                 else Time(self.end_time)
             )
         for key in band_order.keys():
-            self.runtime.list_file[band_order[key]]["sci"] = new_l
+            self.runtime.list_file[band_order[key]]["sci"] = sorted(
+                new_l, key=lambda group: -self.wf_window_weight.get(group, {}).get(band_order[key], 0))
             self.runtime.list_file[band_order[key]]["extra_target"] = _bef_target
             self.runtime.list_file[band_order[key]]["extra_radec"] = _bef_radec
         time_start = self.sequence.local_to_utc(time_start)
@@ -1113,6 +1181,7 @@ class AutoSurvey:
             group_overhead=self.group_overhead,
             group_usable_from=self.group_usable_from,
             single_band_groups=getattr(self, "single_band_ids", None),
+            single_band_window_weight=self.wf_window_weight,
             dh_exp_time=getattr(self, "dh_exp_time", 60),
         )
         if only_extra and getattr(self, "_oe_saved", None) is not None:
@@ -1337,6 +1406,9 @@ class AutoSurvey:
                 band["visits"].append(dict(period=int(self.period), row=index,
                                            object_name=str(frame.iloc[index]["0"]), jd=float(row[0].jd),
                                            exposure_seconds=float(row[9])))
+        cadence = self.sequence.wf_cadence
+        if cadence is not None and cadence.coverage_bands:
+            cadence.committed.update(self.sequence.regular_wf_visits(exposures))
         self.completed.update((str(row[8]), str(row[3])) for row in exposures)
         self.period += 1
         self._apply_reserved_gap()
@@ -1380,10 +1452,9 @@ class AutoSurvey:
                 while (DH_times[0] - self.current_time).value > 0.003:
                     self.initial_group(self.current_time, self.end_time)
                     if self.one_step_survey() is False:
-                        night_over = True
+                        # All currently usable WF fields can be on cooldown while DH is still due.
+                        self.current_time = max(self.current_time, DH_times[0])
                         break
-                if night_over:
-                    break
                 DH_groups_current = DH_groups[0]
                 self.one_step_DH(DH_groups_current)
                 DH_groups.pop(0)
@@ -1444,6 +1515,8 @@ class AutoSurvey:
                              if name in issue["targets"] and issue["band"] == band]
                 if omissions:
                     reason = omissions[0]["reason"]
+                elif target.get("native_deferral"):
+                    reason = target["native_deferral"]
                 elif any(check.get("selected") for check in target["checks"]):
                     reason = "selected_but_no_exposure_written"
                 elif target.get("cadence_minutes") is not None:

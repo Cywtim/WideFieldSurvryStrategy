@@ -6,6 +6,7 @@ from datetime import date
 from pathlib import Path
 
 from ..config import coords, numeric, table
+from .wf_balance import rolling_balance
 
 
 def _bands(requested, program, profile):
@@ -53,27 +54,31 @@ def altitude_limits(profile, program, spec=None):
     return low, high
 
 
-def _append_extra(options, row, pointing, path):
+def _extra_entry(row, pointing, path):
     name = row["source_name"]
-    options["extra_id"].append(pointing)
-    options["extra_name"].append(name)
-    options["extra_exp"].append(numeric(row["exposure_seconds"], "exposure seconds", 0.001, 86400))
-    options["extra_group"].append(int(row["legacy_group"]) if row["legacy_group"] else None)
-    distance = row["legacy_max_separation_rad"]
-    options["extra_dist"].append(numeric(distance, "maximum separation", 0, math.pi) if distance else None)
     if row["placement"] not in {"before", "after"} or row["mandatory"].lower() not in {"true", "false"}:
         raise ValueError(f"{path}: invalid placement or mandatory flag on {name!r}")
-    options["extra_when"].append(row["placement"])
-    options["extra_must"].append(row["mandatory"].lower() == "true")
+    distance = row["legacy_max_separation_rad"]
     cadence = row["cadence"]
-    options["extra_cadence"].append(numeric(cadence, "cadence minutes", 0.001, 1440) if cadence else None)
+    return dict(extra_id=pointing, extra_name=name,
+                extra_exp=numeric(row["exposure_seconds"], "exposure seconds", 0.001, 86400),
+                extra_group=int(row["legacy_group"]) if row["legacy_group"] else None,
+                extra_dist=numeric(distance, "maximum separation", 0, math.pi) if distance else None,
+                extra_when=row["placement"], extra_must=row["mandatory"].lower() == "true",
+                extra_cadence=numeric(cadence, "cadence minutes", 0.001, 1440) if cadence else None)
+
+
+def _append_extra(options, entry):
+    for key, value in entry.items():
+        options[key].append(value)
 
 
 def _optional_targets(options, root, catalog, night, explicit_ids):
     path = root / catalog
     columns = ("source_name", "enabled", "field_id", "ra_deg", "dec_deg", "window_start", "window_end",
                "exposure_seconds", "legacy_group", "legacy_max_separation_rad", "placement", "mandatory", "cadence")
-    targets = []
+    entries = []
+    group_sides = {}
     names = set(options["extra_name"])
     for row in table(path, columns):
         name = row["source_name"]
@@ -96,11 +101,25 @@ def _optional_targets(options, root, catalog, night, explicit_ids):
                 raise ValueError(f"{path}: {name!r} requires either a grid field ID or coordinates")
         else:
             pointing = list(map(math.radians, coords(row["ra_deg"], row["dec_deg"])))
-        _append_extra(options, row, pointing, path)
-        targets.append(dict(target_id=name, field_id=pointing if row["field_id"] else None,
-                            exposure_seconds=options["extra_exp"][-1]))
-        if row["cadence"]:
-            targets[-1]["cadence_minutes"] = options["extra_cadence"][-1]
+        entry = _extra_entry(row, pointing, path)
+        entries.append((entry, pointing if row["field_id"] else None))
+        if entry["extra_group"] is not None and entry["extra_cadence"] is None:
+            group_sides.setdefault(entry["extra_group"], set()).add(entry["extra_when"])
+
+    targets = []
+    for entry, field_id in entries:
+        group = entry["extra_group"]
+        target = dict(target_id=entry["extra_name"], field_id=field_id,
+                      exposure_seconds=entry["extra_exp"], legacy_group=group)
+        if entry["extra_cadence"] is not None:
+            target["cadence_minutes"] = entry["extra_cadence"]
+        if entry["extra_cadence"] is None and len(group_sides.get(group, ())) > 1:
+            # The native writer has separate before/after queues. Let the boundary
+            # planner choose a single side for this group in each requested band.
+            target["native_deferral"] = "mixed_group_placement"
+        else:
+            _append_extra(options, entry)
+        targets.append(target)
     return targets
 
 
@@ -135,7 +154,7 @@ def _recurring_options(profile, recipe, night, wf_bands, explicit_ids):
             ra = (ra + float(row["odd_day_ra_delta_deg"] or 0)) % 360
             dec += float(row["odd_day_dec_delta_deg"] or 0)
             ra, dec = coords(ra, dec)
-        _append_extra(result, row, [math.radians(ra), math.radians(dec)], path)
+        _append_extra(result, _extra_entry(row, [math.radians(ra), math.radians(dec)], path))
     missing = set(programs) - {program for program, target in seen}
     if missing:
         raise ValueError(f"{path}: no targets for {sorted(missing)}")
@@ -145,10 +164,11 @@ def _recurring_options(profile, recipe, night, wf_bands, explicit_ids):
     return result
 
 
-def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=None, explicit_temp_ids=()):
+def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=None, explicit_temp_ids=(),
+                  targets=None, history_events=None):
     """Build native science settings. Explicit band lists take precedence over the nightly recipe.
 
-    Overrides may supply wf_bands, dh_bands, recurring_programs, excluded_dh_groups or
+    Overrides may supply wf_bands, dh_bands, wf_balance, recurring_programs, excluded_dh_groups or
     individual settings from the recipe's options dictionary (inside an options object).
     Night is the civil date of the evening at the telescope, including for dawn exposures.
     """
@@ -159,7 +179,7 @@ def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=Non
     overrides = {} if overrides is None else overrides
     if not isinstance(overrides, dict):
         raise ValueError("Nightly recipe overrides must be a JSON object")
-    unknown = set(overrides) - {"wf_bands", "dh_bands", "recurring_programs", "excluded_dh_groups", "options"}
+    unknown = set(overrides) - {"wf_bands", "dh_bands", "wf_balance", "recurring_programs", "excluded_dh_groups", "options"}
     if unknown:
         raise ValueError(f"Unknown nightly recipe keys: {sorted(unknown)}")
     options = recipe["options"].copy()
@@ -169,7 +189,17 @@ def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=Non
     options.update(edits)
     _validate_options(options)
     recipe.update(overrides)
-    wide = _bands(wf_bands if wf_bands is not None else recipe["wf_bands"], "WF", profile)
+    if recipe.get("wf_balance") is None:
+        wide = _bands(wf_bands if wf_bands is not None else recipe["wf_bands"], "WF", profile)
+    else:
+        requested, source = None, "monthly_history"
+        if wf_bands is not None:
+            requested, source = _bands(wf_bands, "WF", profile), "explicit_wf_bands"
+        elif "wf_bands" in overrides:
+            requested, source = _bands(overrides["wf_bands"], "WF", profile), "nightly_recipe"
+        options["wf_balance"] = rolling_balance(profile, night, recipe["wf_balance"], requested, source,
+                                                targets=targets, history_events=history_events)
+        wide = options["wf_balance"]["selected_bands"]
     deep = _bands(dh_bands if dh_bands is not None else recipe["dh_bands"], "DH", profile)
 
     deep_program = profile["programs"]["DH"]
