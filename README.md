@@ -4,6 +4,8 @@ Python scripts and a DSH skill for imaging surveys. Given a project profile, a t
 
 The WFST example includes WF, DH, and EX targets and an excerpt from a real night log. The independent survey example provides a starting point for other teams. It observes targets specified by coordinates in the i band on a seven-night cadence. [WFST example](examples/wfst/project.json) · [Independent survey example](examples/independent/project.json)
 
+[Traveller feasibility and optimality theory](docs/traveller-mathematical-model.md) studies constraint compatibility, existence of an optimum, computation and certification, and long-run survey feasibility. It includes a parameterized model and limited Lean-checked results; it does not adopt a solver or change scheduling behavior.
+
 ## Quick start
 
 On macOS or Linux, run the following commands from the repository root to install all dependencies with Python 3.11.
@@ -24,14 +26,23 @@ Each `plan` run saves an exposure list and sky map beside the selected profile, 
 
 To redraw a figure from saved results, use `python -m wfst_strategy.plot_sky_map` for an observing-frequency report or `python -m wfst_strategy.plot_daily_plan` for a nightly draft. [Plotting commands and examples](skills/survey-strategy/references/plotting.md)
 
-For operational WFST scheduling, run the independent WFST module with the complete telescope profile. This example generates science periods from observed history and puts all outputs in a new trial directory.
+### From a delivered night log to the next WFST plan
+
+When a new log arrives, import it before planning from that night's observations. Set `telescope` to the directory containing the operational Data profile. In this example the December 2 workbook is already in the telescope's raw archive.
 
 ```sh
-survey-strategy --profile /path/to/wfst/project.json plan-night --night 2026-12-03 \
+telescope=/path/to/wfst
+survey-strategy --profile "$telescope/project.json" logs update "$telescope/raw/nightly/WFST_261202.xlsx"
+```
+
+Copying the workbook into `raw/nightly/` only stores the file. The command updates the observing history. Check the returned night, import status and quality counts, then use the same profile to generate the December 3 trial. [Nightly imports and corrections](docs/operations.md#update-observing-history)
+
+```sh
+survey-strategy --profile "$telescope/project.json" plan-night --night 2026-12-03 \
   --wf-bands u r --dh-bands u g r --output-dir /path/to/new/trial
 ```
 
-Leave out `--wf-bands` to let the operational WFST recipe select the two filters with the fewest accepted WF visits in the rolling 30-night window. Count each grid field and filter once per local observing night. Within the same revisit priority, prefer a visit that completes the field’s u, g and r coverage in that window. The nightly plan records the counts and projected completions. The native WF scheduler checks the last accepted observation for each pointing and filter, skips early repeats, and prioritizes visits within the configured revisit window. Omit `--output-dir` for a new official night. Each night considers enabled entries in the project recipe’s optional temporary-target catalog, including visits that fit at WF or DH boundaries. Use `--temp ID` or `--spec requests.json` to add independent temporary visits. Temp placement defaults to `auto`. The trial reports feasible before/after choices using the neighboring commanded positions. [Agent review of placement](skills/survey-strategy/references/temporary-periods.md#automatic-placement-and-agent-review) [WFST period workflow](skills/survey-strategy/references/utilities.md#wfst-science-periods)
+Leave out `--wf-bands` to let the operational WFST recipe select two filters using observable pointing/filter revisit demand and accepted WF visits in the rolling 30-night window. The operational WFST cadence is 4–7 nights. Deadline and recent-overdue filters enter the first tier; within a tier, the default score weights recent pressure at 75% and monthly deficit at 25%. Count each grid field and filter once per local observing night. Within the same revisit priority, prefer a visit that completes the field’s u, g and r coverage in that window. Automatic selection now compares complete schedules for all configured filter sets. The operational recipe uses `monthly_constraint_mode: "soft"`: monthly history is a final tie-break and diagnostic, with no per-visit monthly veto or final monthly cap. After timing and visibility validation, prioritize critical revisit service and due visits, then a smaller nightly selected-filter count range, more same-pointing pairs, more WF exposures and a smaller monthly range. Explicit `hard` mode remains available for projects requiring the historical cap. Read the [nightly planning workflow](skills/survey-strategy/references/nightly-planning.md) for input checks, report interpretation and trial comparisons. WFST configures `same_night_pair_bands: ["u", "g"]`: within each cadence class, prefer completing the other filter on the same field and reserve time for the second pass. The nightly plan records the counts, projected completions and `wf_balance.monthly_gap_guard` candidate review. The native WF scheduler checks the last accepted observation for each pointing and filter, skips early repeats, and prioritizes visits within the configured revisit window. Omit `--output-dir` for a new official night. Each night considers enabled entries in the project recipe’s optional temporary-target catalog, including visits that fit at WF or DH boundaries. Use `--temp ID` or `--spec requests.json` to add independent temporary visits. Temp placement defaults to `auto`. The trial reports feasible before/after choices using the neighboring commanded positions. [Agent review of placement](skills/survey-strategy/references/temporary-periods.md#automatic-placement-and-agent-review) [WFST period workflow](skills/survey-strategy/references/utilities.md#wfst-science-periods)
 
 For an indexed WFST night or an unpublished native schedule, `plan-periods` compares temporary visits at the boundaries of WF and DH periods. A trial contains its own period files and a comparison with the source night. [Independent temp periods](skills/survey-strategy/references/temporary-periods.md)
 
@@ -46,11 +57,7 @@ profile=wfst/project.json
 python -m wfst_strategy --profile "$profile" validate
 ```
 
-The full WFST profile accepts nightly Excel (.xlsx), CSV and delimited text (.txt) files. For example, from the data repository root, import the delivered December 2 workbook with one command.
-
-```sh
-python -m wfst_strategy --profile wfst/project.json logs update /path/to/WFST_261202.xlsx
-```
+The WFST reader accepts nightly Excel (.xlsx), CSV and delimited text (.txt) files. Another telescope can supply its own reader and filename convention. [Configure a log reader](docs/operations.md#configure-an-observatorys-log-reader)
 
 From any working directory, `--profile` accepts an absolute path or a path relative to that directory. Catalogs, logs and request storage configured with relative paths resolve from `project.json`. A relative CLI `--output` path resolves from the working directory. The nightly CSV and PNG go into `obs/YYMMDD/` beside the profile. The WFST module generates the numbered periods and merged products in the same dated directory.
 

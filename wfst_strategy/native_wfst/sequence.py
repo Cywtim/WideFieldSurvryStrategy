@@ -16,7 +16,11 @@ class SequenceWriter:
         self.runtime = runtime
         self.geometry = geometry
         self.wf_cadence = wf_cadence
+        self._monthly_provisional = set()
         self.command_alt_limits = None
+        self.pair_retry_margin = 0
+        self._retry_band_active = None
+        self._pair_retry = None
 
     def local_to_utc(self, time0, deltatime=TimeDelta(8 * 60 * 60, format="sec")):
         return time0 - deltatime
@@ -80,6 +84,89 @@ class SequenceWriter:
                                                      self.command_alt_limits, period)
             rows = [r for r, ok in zip(rows, keep) if ok]
         return self.regular_wf_visits(rows)
+
+    def _pair_retry_fields(self, band, groups, provisional):
+        """Return eligible, unvisited partners in this period's WF groups."""
+        cadence = self.wf_cadence
+        if cadence is None or band not in cadence.pair_bands:
+            return set()
+        other = next(b for b in cadence.pair_bands if b != band)
+        visited = cadence.committed.union(provisional)
+        return {int(f) for g in groups for f in self.runtime.groups[g]
+                if (int(f), other) in visited and (int(f), band) not in visited
+                and cadence.status(f, band)[1] > 0}
+
+    def _nightly_retry_allowed(self, band, provisional):
+        """In soft monthly mode, retry only the less-observed paired filter."""
+        cadence = self.wf_cadence
+        if cadence.monthly_counts is not None:
+            return True
+        other = next(b for b in cadence.pair_bands if b != band)
+        visits = cadence.committed.union(provisional)
+        return sum(b == band for _, b in visits) < sum(b == other for _, b in visits)
+
+    def _pair_retry_ready(self, time_now, exp_time):
+        """Stop the final pass only when allowed partners can fill the retry time."""
+        retry = self._pair_retry
+        if retry is None or retry["stopped"]:
+            return bool(retry and retry["stopped"])
+        remaining = (retry["end"].jd - time_now.jd) * 86400
+        # Reserve a filter change and a group setup for every candidate group.
+        slots = int((remaining - 300 - retry["overhead"] * len(retry["groups"])
+                     - self.pair_retry_margin * (exp_time + 17)) // (exp_time + 17))
+        if slots < 1:
+            return False
+        provisional = set(self._monthly_provisional)
+        fields = self._pair_retry_fields(retry["band"], retry["groups"], provisional)
+        allowed = 0
+        for field in sorted(fields):
+            if (self._nightly_retry_allowed(retry["band"], provisional)
+                    and self.wf_cadence.monthly_visit_allowed(field, retry["band"], provisional)):
+                provisional.add((field, retry["band"]))
+                allowed += 1
+                if allowed >= slots:
+                    retry["stopped"] = True
+                    return True
+        return False
+
+    def _retry_pairs(self, rows, time_now, time_end, period, groups, band,
+                     sci_region, band_region, job, exp_time, dither, log_folder, overhead):
+        """Recheck paired WF visits after later-band credits; never replay extras."""
+        provisional = set(self._retained_pass_visits(rows, period))
+        self._monthly_provisional = set(provisional)
+        fields = self._pair_retry_fields(band, groups, provisional)
+        if (not fields or not self._nightly_retry_allowed(band, provisional)
+                or not any(self.wf_cadence.monthly_visit_allowed(f, band, provisional) for f in fields)):
+            return rows, time_now
+        if rows and str(rows[-1][3]) != band:
+            time_now += TimeDelta(300, format="sec")
+        for group, selected in self.wf_cadence.pass_runs(groups, self.runtime.groups, band, provisional):
+            members = fields.intersection(self.runtime.groups[group])
+            if selected is not None:
+                members.intersection_update(selected)
+            if not members:
+                continue
+            time_now += TimeDelta(overhead, format="sec")
+            if time_now + TimeDelta(exp_time, format="sec") > time_end:
+                break
+            chosen_dither = dither
+            if chosen_dither is None:
+                history = pd.read_csv(f"{log_folder}/sci_summary_{band}.csv")
+                count = int(history[history["group"] == group].iloc[:, 1:].sum(axis=1).iloc[0])
+                chosen_dither = "d" if count % 2 == 0 else "no_d"
+            _, illuminated = self.geometry.get_moon_phase(time_now)
+            self._retry_band_active = band
+            added, time_now = self._science_tiles(
+                [], time_now, group, band, time_end - TimeDelta(exp_time, format="sec"),
+                sci_dither=chosen_dither, exp_time=exp_time, job=job,
+                pre_region=sci_region, band_region=band_region,
+                moon_dist=30 if illuminated > 0.5 else 25,
+                selected_fields=members, provisional=provisional)
+            self._retry_band_active = None
+            rows.extend(added)
+            provisional.update(self._retained_pass_visits(added, period))
+            self._monthly_provisional = set(provisional)
+        return rows, time_now
 
     def region_condition(self, condition_list):
         if len(condition_list) != 2:
@@ -297,6 +384,14 @@ class SequenceWriter:
             visits = self.wf_cadence.ranked_visits(visits, filter_id, provisional)
         previous_index = -2
         for i, tile in visits:
+            if (self._retry_band_active == filter_id
+                    and not self._nightly_retry_allowed(filter_id, self._monthly_provisional)):
+                break
+            if not deep and self._pair_retry is not None and self._pair_retry_ready(time_now, exp_time):
+                break
+            if (not deep and self.wf_cadence is not None and not self.wf_cadence.monthly_visit_allowed(
+                    tile, filter_id, getattr(self, "_monthly_provisional", set()))):
+                continue
             starts_row = i != previous_index + 1
             previous_index = i
             if time_now > time_end:
@@ -344,6 +439,8 @@ class SequenceWriter:
                     sci_dither,
                 ]
             )
+            if not deep and self.wf_cadence is not None:
+                self._monthly_provisional.add((int(tile), filter_id))
             row_length += 1
             time_now += TimeDelta(exp_time + 17, format="sec")
         return obs_seq, time_now
@@ -481,6 +578,13 @@ class SequenceWriter:
             time_now = time_now_new
             prev_filter = filter_id
             prev_group = id_now
+        retry = self._pair_retry
+        self._pair_retry = None
+        if retry is not None:
+            obs_seq, time_now = self._retry_pairs(
+                obs_seq, time_now, time_end, period, retry["groups"], retry["band"],
+                sci_region, id_sci_region.get(retry["band"], [[None, None], [None, None]]),
+                sci_job, sci_exp_time, sci_dither, sci_log_folder, group_overhead)
         for i in range(len(obs_seq)):
             altaz_frame = AltAz(obstime=obs_seq[i][0], location=self.runtime.location)
             obs_seq[i][4] = (
@@ -544,6 +648,12 @@ class SequenceWriter:
         # Reserve the one-pass groups for their most time-sensitive filter. If
         # that filter cannot execute, the following filters may still try.
         provisional = set()
+        self._monthly_provisional = set()
+        self._pair_retry = None
+        paired_passes = bool(self.wf_cadence is not None and self.wf_cadence.pair_bands
+                             and set(band_order.values()) == set(self.wf_cadence.pair_bands))
+        if paired_passes:
+            single_band_groups = None
         preferred_pass = {}
         for group in single_band_groups or ():
             weights = (single_band_window_weight or {}).get(int(group), {})
@@ -687,6 +797,11 @@ class SequenceWriter:
             _ex_need_band > 0 and extra_must is not None and any((bool(x) for x in extra_must))
         )
         for key in order_list:
+            if paired_passes and key == order_list[-1]:
+                retry_band = band_order[order_list[0]]
+                retry_groups = [g for g in list_file[retry_band]["sci"] if g < self.runtime.wf_count]
+                self._pair_retry = dict(band=retry_band, groups=retry_groups,
+                                        end=time_end, overhead=group_overhead, stopped=False)
             pass_start = len(obs_seq)
             filter_id = band_order[key]
             if _extra_reserved:
@@ -697,6 +812,12 @@ class SequenceWriter:
                     _te_sci = Time(time_now)
             else:
                 _te_sci = time_end
+            if paired_passes:
+                remaining = len(order_list) - list(order_list).index(key)
+                available = max(0, (time_end.jd - time_now.jd)*86400 - 300*(remaining-1))
+                paired_end = Time(time_now.jd + available/remaining/86400, format="jd")
+                if paired_end.jd < _te_sci.jd:
+                    _te_sci = paired_end
             if filter_id in id_sci_region.keys():
                 band_sci_region = id_sci_region[filter_id]
             else:
@@ -735,6 +856,8 @@ class SequenceWriter:
                 for _, available in groupby(groups, key=lambda g: _delay[g] if group_usable_from else 0):
                     runs.extend(self.wf_cadence.pass_runs(list(available), self.runtime.groups, filter_id, provisional))
             for id_now, selected_fields in runs:
+                if self._pair_retry is not None and self._pair_retry["stopped"]:
+                    break
                 if time_now.jd > _te_sci.jd:
                     break
                 time_now += TimeDelta(group_overhead, format="sec")
@@ -882,6 +1005,14 @@ class SequenceWriter:
                 )
             if self.wf_cadence is not None and self.wf_cadence.coverage_bands and key != order_list[-1]:
                 provisional.update(self._retained_pass_visits(obs_seq[pass_start:], period))
+                self._monthly_provisional = set(provisional)
+        retry = self._pair_retry
+        self._pair_retry = None
+        if retry is not None:
+            obs_seq, time_now = self._retry_pairs(
+                obs_seq, time_now, time_end, period, retry["groups"], retry["band"],
+                sci_region, id_sci_region.get(retry["band"], [[None, None], [None, None]]),
+                sci_job, sci_exp_time, sci_dither, sci_log_folder, group_overhead)
         for i in range(len(obs_seq)):
             altaz_frame = AltAz(obstime=obs_seq[i][0], location=self.runtime.location)
             Alt_now_tile = (

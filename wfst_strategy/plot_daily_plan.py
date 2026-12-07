@@ -9,14 +9,20 @@ from zoneinfo import ZoneInfo
 from .config import daily_plot_reference
 
 
-# Label, marker, color and area (pt²) for commanded centers on the WFST reference map.
+# Label, outline marker and area (pt²) for commanded centers on the WFST reference map.
 _PROGRAM_STYLES = {
-    "WF": ("WF", "s", "#326e9b", 9),
-    "DH": ("DH", "^", "#ae491c", 24),
-    "EX.NEP": ("NEP", "o", "#14394a", 40),
-    "EX.M31": ("M31", "D", "#71502b", 36),
-    "temp": ("temp", "*", "#247767", 95),
+    "WF": ("WF", "s", 32),
+    "DH": ("DH", "^", 70),
+    "EX.NEP": ("NEP", "o", 58),
+    "EX.M31": ("M31", "D", 54),
+    "temp": ("temp", "*", 145),
 }
+
+
+# Match the WFST observed-pointing map so measured and planned filters read alike.
+_FILL_ALPHA = 0.75
+_BAND_COLORS = {"u": "dodgerblue", "g": "limegreen", "r": "darkorange", "i": "red", "z": "purple"}
+_OTHER_COLORS = ("#0072b2", "#aa4499", "#009e73", "#664733", "#332288", "#e69f00")
 
 
 def _map_lon(ra_deg):
@@ -131,50 +137,77 @@ def _draw_program_markers(ax, exposures):
             counts[program] += 1
 
     handles = []
-    for program, (label, marker, color, size) in _PROGRAM_STYLES.items():
+    for program, (label, marker, size) in _PROGRAM_STYLES.items():
         if counts[program]:
             ra, dec = np.asarray(sorted(positions[program])).T
             handles.append(ax.scatter(np.deg2rad(_map_lon(ra)), np.deg2rad(dec),
                                       marker=marker, s=size, facecolors="none",
-                                      edgecolors=color, linewidths=0.8, zorder=5,
+                                      edgecolors="#273442", linewidths=0.7, zorder=6,
                                       label=f"{label} ({counts[program]})"))
     return handles
 
 
-def _draw_centers(ax, fields, counts):
-    """Draw portable, filter-colored centers when no field reference is configured."""
+def _band_palette(counts, profile):
+    from matplotlib.colors import to_rgba
+
+    project_bands = {band for rule in profile.get("programs", {}).values() for band in rule.get("bands", ())}
+    colors = dict(_BAND_COLORS)
+    for i, band in enumerate(sorted((project_bands | counts.keys()) - colors.keys())):
+        colors[band] = _OTHER_COLORS[i % len(_OTHER_COLORS)]
+    return {band: to_rgba(color, alpha=_FILL_ALPHA) for band, color in colors.items()}
+
+
+def _draw_blocks(ax, positions, shape, size, bands, colors, *, divider):
+    """Fill the program marker in equal-width strips, one per exposure."""
+    from matplotlib.collections import PathCollection
+    from matplotlib.markers import MarkerStyle
+    from matplotlib.transforms import Bbox, IdentityTransform
+
+    marker = MarkerStyle(shape)
+    outline = marker.get_path().transformed(marker.get_transform())
+    bounds = outline.get_extents()
+    for i, band in enumerate(bands):
+        path = outline
+        if len(bands) > 1:
+            left = bounds.xmin + i * bounds.width / len(bands)
+            right = bounds.xmin + (i + 1) * bounds.width / len(bands)
+            path = outline.clip_to_bbox(Bbox.from_extents(left, bounds.ymin, right, bounds.ymax))
+        layer = PathCollection([path], sizes=[size], offsets=positions, offset_transform=ax.transData,
+                               facecolors=colors[band], edgecolors="white" if len(bands) > 1 else "none",
+                               linewidths=divider, zorder=5)
+        layer.set_transform(IdentityTransform())
+        ax.add_collection(layer, autolim=False)
+
+
+def _marker_style(program):
+    _, shape, area = _PROGRAM_STYLES.get(program, ("", "o", 32))
+    return shape, area
+
+
+def _draw_centers(ax, fields, counts, colors, *, reference, point_styles):
+    """Fill markers by filter while retaining the multiplicity of repeated exposures."""
     import numpy as np
     from matplotlib.lines import Line2D
-    from matplotlib.path import Path as MarkerPath
 
     grouped = defaultdict(list)
     for position, bands in fields.items():
-        grouped[tuple(sorted(bands))].append(position)
-    palette = ("#0072b2", "#d55e00", "#009e73", "#aa4499",
-               "#e69f00", "#332288", "#56b4e9", "#664733")
-    colors = {band: palette[i % len(palette)] for i, band in enumerate(sorted(counts))}
-
-    lon = np.linspace(-np.pi, np.pi, 721)
-    ra = np.deg2rad(270) - lon
-    dec = np.arctan(math.tan(math.radians(23.4393)) * np.sin(ra))
-    ecliptic, = ax.plot(lon, dec, color="#59636b", linewidth=1, linestyle="--",
-                        label="J2000 ecliptic", zorder=2)
-    for combination, points in grouped.items():
+        ordered = tuple(b for b in colors for _ in range(bands[b]))
+        shape, area = point_styles.get(position, ("o", 23))
+        grouped[shape, area, ordered].append(position)
+    for (shape, area, bands), points in grouped.items():
         ra_deg, dec_deg = np.asarray(points).T
-        x, y = np.deg2rad(_map_lon(ra_deg)), np.deg2rad(dec_deg)
-        for i, band in enumerate(combination):
-            marker = "o"
-            if len(combination) > 1:
-                step = 360 / len(combination)
-                arc = np.deg2rad(np.linspace(i * step, (i + 1) * step, 25))
-                vertices = [(0, 0), *zip(np.cos(arc), np.sin(arc)), (0, 0), (1, 1)]
-                codes = [MarkerPath.MOVETO] + [MarkerPath.LINETO] * len(arc)
-                # The final invisible move fixes the scale for every wedge.
-                marker = MarkerPath(vertices, codes + [MarkerPath.CLOSEPOLY, MarkerPath.MOVETO])
-            ax.scatter(x, y, s=23, marker=marker, color=colors[band], edgecolors="none", zorder=3)
+        positions = np.column_stack((np.deg2rad(_map_lon(ra_deg)), np.deg2rad(dec_deg)))
+        _draw_blocks(ax, positions, shape, area, bands, colors, divider=0.28)
     handles = [Line2D([], [], color=colors[b], marker="o", linestyle="none",
-                      label=f"{b} ({counts[b]})") for b in sorted(counts)]
-    return [*handles, ecliptic]
+                      label=f"{b} ({counts[b]})") for b in colors if b in counts]
+    if not reference:
+        lon = np.linspace(-np.pi, np.pi, 721)
+        ra = np.deg2rad(270) - lon
+        dec = np.arctan(math.tan(math.radians(23.4393)) * np.sin(ra))
+        ecliptic, = ax.plot(lon, dec, color="#59636b", linewidth=1, linestyle="--",
+                            label="J2000 ecliptic", zorder=2)
+        handles.append(ecliptic)
+    return handles
 
 
 def render_daily_plan(path, draft, profile):
@@ -185,15 +218,24 @@ def render_daily_plan(path, draft, profile):
 
     exposures = draft["exposures"]
     counts = Counter(row["band"] for row in exposures)
-    fields = defaultdict(set)
-    for row in exposures:
-        fields[(row["commanded_ra_deg"] % 360, row["commanded_dec_deg"])].add(row["band"])
-
+    fields = defaultdict(Counter)
+    point_styles = {}
     reference = daily_plot_reference(profile)
-    entries = (len({r["program"] for r in exposures if r.get("program") in _PROGRAM_STYLES})
-               if reference else len(counts) + 1)
-    legend_columns = max(1, min(5, entries))
-    footer = 0.77 + 0.25 * math.ceil(entries / legend_columns) if entries else 0.7
+    for row in exposures:
+        pos = (row["commanded_ra_deg"] % 360, row["commanded_dec_deg"])
+        fields[pos][row["band"]] += 1
+        if reference:
+            style = _marker_style(row.get("program"))
+            if pos not in point_styles or style[1] > point_styles[pos][1]:
+                point_styles[pos] = style
+    colors = _band_palette(counts, profile)
+
+    program_count = len({r["program"] for r in exposures if r.get("program") in _PROGRAM_STYLES})
+    program_rows = math.ceil(program_count / 5) if reference else 0
+    band_rows = math.ceil((len(counts) + (0 if reference else 1)) / 5)
+    band_height = 0.27 * band_rows + (0.20 if band_rows else 0)
+    program_height = 0.27 * program_rows + (0.20 if program_rows else 0)
+    footer = 0.78 + band_height + program_height + (0.20 if reference else 0)
     height = 4.85 + footer
     fig = Figure(figsize=(9.0, height), facecolor="white")
     FigureCanvasAgg(fig)
@@ -201,13 +243,20 @@ def render_daily_plan(path, draft, profile):
     fig.subplots_adjust(left=0.09, right=0.95, top=1 - 0.99 / height, bottom=footer / height)
     if reference:
         _draw_reference_fields(ax, exposures, reference)
-        handles = _draw_program_markers(ax, exposures)
-    else:
-        handles = _draw_centers(ax, fields, counts)
-    if handles:
-        fig.legend(handles=handles, loc="lower center", ncol=legend_columns, frameon=False,
-                   fontsize=9, columnspacing=1.3, bbox_to_anchor=(0.5, 0.01),
-                   markerscale=1.25 if reference else 1)
+    filters = _draw_centers(ax, fields, counts, colors, reference=bool(reference), point_styles=point_styles)
+    symbols = _draw_program_markers(ax, exposures) if reference else []
+    y = 0.04
+    if reference:
+        fig.text(0.5, y / height, "Gray: extinction mask     ·     Yellow dots: ecliptic     ·     Red outlines: planned fields",
+                 ha="center", va="bottom", fontsize=8, color="#45515a")
+        y += 0.20
+    for handles, title, space in ((filters, "One colored block per exposure  ·  totals by filter", band_height),
+                                  (symbols, "Program symbol (exposures)", program_height)):
+        if handles:
+            fig.legend(handles=handles, title=title, loc="lower center", ncol=min(5, len(handles)),
+                       frameon=False, fontsize=9, title_fontsize=9, borderaxespad=0,
+                       bbox_to_anchor=(0.5, y / height))
+            y += space
 
     lon_ticks = np.arange(-150, 151, 30)
     ax.set_xticks(np.deg2rad(lon_ticks))

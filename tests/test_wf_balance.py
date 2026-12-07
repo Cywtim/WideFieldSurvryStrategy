@@ -148,3 +148,39 @@ class MonthlyHistoryTests(unittest.TestCase):
         (self.history / "sci_summary_u.csv").write_text("group,261202,261202.1\n5,.25,.75\n9,0,0\n")
         with self.assertRaisesRegex(ValueError, "Conflicting duplicate date"):
             self.options()
+
+    def test_cadence_filters_candidates_and_preserves_explicit_bands(self):
+        self.profile['programs']['WF']['cadence_nights'] = [4, 7]
+        self.ledger.write_text(self.header +
+            '1,2026-11-26T14:00Z,WF,b,r,30,accepted,v2\n'
+            '2,2026-12-02T14:00Z,WF,a,g,30,accepted,v2\n'
+            '3,2026-12-02T14:00Z,WF,b,r,30,rejected,v2\n')
+        options = self.options(eligible_fields={'2'})
+        recent = options['wf_balance']['recent_revisit']
+        self.assertEqual(recent['eligible_field_ids'], ['2'])
+        self.assertEqual(recent['by_band']['r']['deadline'], 1)
+        self.assertEqual(options['wf_balance']['selected_bands'][0], 'r')
+        forced = self.options(wf_bands=['u','g'], eligible_fields={'2'})
+        self.assertEqual(forced['wf_balance']['selected_bands'], ['u','g'])
+        for bad in [-.1, 1.1, True, '0.5']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.options(overrides={'wf_balance':{**self.config, 'recent_weight':bad}})
+
+    def test_final_projection_uses_observing_night_from_plan(self):
+        from unittest.mock import patch
+        from wfst_strategy.native_wfst.wf_balance import add_balance_projection
+        self.profile['programs']['WF']['cadence_nights']=[4,7]
+        self.profile['_profile_path']='test-profile.json'
+        balance=self.options(eligible_fields={'1','2','3'})['wf_balance']
+        plan={'night':'2026-12-03','wf_balance':balance}
+        with patch('wfst_strategy.native_wfst.wf_balance.config.load', return_value=(self.profile,self.targets)):
+            add_balance_projection(self.profile,plan,[])
+        self.assertEqual(balance['revisit_projection']['cadence_nights'],[4,7])
+        self.assertEqual(balance['revisit_projection']['observable']['r']['known_fields'],1)
+
+    def test_same_night_pair_configuration(self):
+        for pair in [['u'],['u','u'],['u','g','r'],['u','i'],'ug']:
+            with self.subTest(pair=pair),self.assertRaises(ValueError):
+                self.options(overrides={'wf_balance':{**self.config,'same_night_pair_bands':pair}})
+        stats=self.options(overrides={'wf_balance':{**self.config,'same_night_pair_bands':['u','g']}})['wf_balance']
+        self.assertEqual(stats['same_night_pair_bands'],['u','g'])

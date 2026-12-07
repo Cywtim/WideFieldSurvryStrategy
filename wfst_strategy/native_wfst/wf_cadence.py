@@ -19,6 +19,35 @@ class PointingCadence:
         self.coverage_bands = tuple(balance["bands"]) if balance else ()
         self.window_start = (night - timedelta(days=balance["window_nights"] - 1)) if balance else None
         self.committed = set()
+        pair = balance.get("same_night_pair_bands", []) if balance else []
+        selected = balance.get("selected_bands", []) if balance else []
+        self.pair_bands = tuple(pair) if len(pair) == 2 and set(pair) <= set(selected) else ()
+        self.monthly_counts = None
+        self.monthly_range_cap = None
+
+    def enable_monthly_guard(self, balance):
+        """Reserve missing-filter capacity before increasing the monthly range."""
+        self.monthly_counts = dict(balance["accepted_field_nights_by_band"])
+        previous = balance["previous_window"]["accepted_field_nights_by_band"]
+        ranges = [max(values.values())-min(values.values()) for values in (self.monthly_counts, previous)]
+        self.monthly_range_cap = min(ranges)
+
+    def monthly_visit_allowed(self, field, band, provisional=()):
+        if self.monthly_counts is None or band not in self.monthly_counts:
+            return True
+        visits = self.committed.union(provisional)
+        key = (int(field), band)
+        if key in visits:
+            return True
+        counts = self.monthly_counts.copy()
+        for _, visit_band in visits:
+            if visit_band in counts:
+                counts[visit_band] += 1
+        current_range = max(counts.values())-min(counts.values())
+        counts[band] += 1
+        # Until expiry-induced imbalance has been repaired, admit visits that
+        # do not worsen it. The complete schedule must still pass the final cap.
+        return max(counts.values())-min(counts.values()) <= max(current_range, self.monthly_range_cap)
 
     def status(self, field, band):
         """Return the scheduling reason and priority; zero means too early."""
@@ -65,20 +94,34 @@ class PointingCadence:
                 missing.add(other_band)
         return missing == {band}
 
+    def pair_priority(self, field, band, provisional=()):
+        """Close a same-night pair first, then seed pairs whose partner is urgent."""
+        if band not in self.pair_bands:
+            return 0
+        field = int(field)
+        other = next(b for b in self.pair_bands if b != band)
+        if (field, other) in self.committed or (field, other) in provisional:
+            return 20
+        return self.status(field, other)[1]
+
     def visit_priority(self, field, band, provisional=()):
         rank = self.status(field, band)[1]
         if not rank or (int(field), band) in self.committed or (int(field), band) in provisional:
-            return (0, False, False)
-        return rank, self.completes_coverage(field, band, provisional), not self.spatial_repeat(field, band)
+            return (0, 0, False, False) if self.pair_bands else (0, False, False)
+        tail = self.completes_coverage(field, band, provisional), not self.spatial_repeat(field, band)
+        if self.pair_bands:
+            return (rank, self.pair_priority(field, band, provisional), *tail)
+        return (rank, *tail)
 
     def group_priority(self, fields, bands):
         """Compare feasible groups by revisit urgency and then by fields they can finish."""
         if not self.coverage_bands:
             return ()
         priorities = [self.visit_priority(field, band) for field in fields for band in bands]
-        due = sum(max(0, rank - 3) for rank, _, _ in priorities)
-        completions = Counter(rank for rank, completes, _ in priorities if completes)
-        return (max((p[0] for p in priorities), default=0), due,
+        due = sum(max(0, p[0] - 3) for p in priorities)
+        completions = Counter(p[0] for p in priorities if p[-2])
+        pairing = (sum(p[1] == 20 for p in priorities), sum(p[1] for p in priorities)) if self.pair_bands else ()
+        return (max((p[0] for p in priorities), default=0), due, *pairing,
                 *(completions[r] for r in range(5, 0, -1)))
 
     def ranked_visits(self, visits, band, provisional=()):
@@ -125,6 +168,11 @@ class PointingCadence:
                     b: sum(self.completes_coverage(f, b) for f in self.fields) for b in self.coverage_bands
                 },
             }
+        if self.pair_bands:
+            report["same_night_pairing"] = dict(
+                bands=list(self.pair_bands),
+                priority_order=["cadence", "same_night_pair", "rolling_band_completion", "spatial"],
+                reserve_remaining_pass_time=True, allow_both_passes_in_single_band_groups=True)
         return report
 
 

@@ -25,7 +25,7 @@ A new `plan` uses the requested allocation and active profile. It writes `obs/YY
 | A profile with a custom NPZ path in `daily_plot_reference` | Uses that file's field widths, height, and extinction mask. Relative paths resolve from the profile directory. |
 | A profile that omits `daily_plot_reference`, such as `examples/independent/project.json` | Markers show commanded centers by filter. The legend counts exposures per filter. A center used in several bands shows their colors together. |
 
-WFST full-night and period maps use a square for WF, a triangle for DH, a circle for NEP, a diamond for M31 and a star for temp. The legend counts exposures, including repeated visits at a single center. Both project-optional and independently requested temp exposures use the star. An optional grid visit can share a name and coordinates with a WF exposure. Indexed trials carry the row-level attribution in the comparison report. A standalone historical CSV can lack that information.
+WFST full-night and period maps use a square for WF, a triangle for DH, a circle for NEP, a diamond for M31 and a star for temp. The marker centers use the same filter colors as the WFST observed map (u blue, g green, r orange, i red, z purple). The fill inside each program symbol is divided into equal-width blocks. Each block represents one exposure, so repeated exposures in the same filter receive separate blocks of the same color. Separate legends give exposure counts by filter and program, including repeated visits at one center. Both project-optional and independently requested temp exposures use the star. An optional grid visit can share a name and coordinates with a WF exposure. Indexed trials carry the row-level attribution in the comparison report. A standalone historical CSV can lack that information.
 
 Both modes use an east-left Mollweide projection centered at 18 h RA and label the allocation in UTC and local time. WFST's rectangles approximate field extents. Measuring observed area requires exposure footprints.
 
@@ -36,6 +36,8 @@ python -m wfst_strategy.plot_daily_plan --profile examples/wfst/project.json --i
 ```
 
 ## WFST period maps
+
+Open `YYMMDD_pointing_detail.pdf` to read the plan by pointing. The first sheet is also saved as `YYMMDD_pointing_detail.png`. Each static page enlarges a portion of a program footprint and labels each commanded center with its target name and counts such as `u×2  g×1`. The totals below the map apply to that page. Distinct dither positions are shown separately.
 
 For `plan-night` and `plan-periods`, each WF or DH period map includes its own exposures and any independent temp periods assigned to it. Compare the time from the preceding WF or DH shutter close to the first temp shutter open with the time from the last temp shutter close to the following WF or DH shutter open. The shorter gap decides which map includes the temp period. Equal gaps go to the following period. With only one WF or DH neighbor, use that neighbor’s map. On a night without WF or DH, find independent temp visits on the full-night map. EX periods have their own maps.
 

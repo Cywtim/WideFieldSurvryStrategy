@@ -25,6 +25,8 @@ def _run_science(work, profile_path, night, start, end, args, wf_bands, dh_bands
     """Run one native simulation with its own ephemeris, random seed, and scratch state."""
     request = dict(profile=str(profile_path.resolve()), night=night.isoformat(), start=start.isoformat(),
                    end=end.isoformat(), wf_bands=wf_bands, dh_bands=dh_bands, reserved_gaps=gaps, explicit_temp_ids=explicit_ids,
+                   monthly_visit_guard=getattr(args, "_monthly_visit_guard", False),
+                   pair_retry_margin=getattr(args, "_pair_retry_margin", 0),
                    constraints={key: spec[key] for key in ("period_limits", "instrument") if key in spec},
                    overrides=json.loads(args.recipe.read_text(encoding="utf-8")) if args.recipe else {})
     (work / "settings.json").write_text(json.dumps(request), encoding="utf-8")
@@ -45,7 +47,8 @@ def _run_science(work, profile_path, night, start, end, args, wf_bands, dh_bands
 def generate_night(args, profile, targets):
     """Create a new dated publication or a separate trial from telescope-owned inputs."""
     with terrestrial_time():
-        return _generate(args, profile, targets)
+        from .wf_guard import guarded_generate
+        return guarded_generate(args, profile, targets, _generate)
 
 
 def _generate(args, profile, targets):
@@ -190,7 +193,7 @@ def _generate(args, profile, targets):
         with TemporaryDirectory(prefix=".wfst-publication-", dir=dest.parent) as publication:
             stage = Path(publication) / "night"
             write_trial(stage, night, profile, loaded, result, reports=reports,
-                        plot_status="Scheduled" if official else "Trial")
+                        plot_status=getattr(args, "_plot_status", "Scheduled" if official else "Trial"))
             if dest.exists():
                 raise ValueError(f"Destination already exists: {dest}")
             stage.rename(dest)

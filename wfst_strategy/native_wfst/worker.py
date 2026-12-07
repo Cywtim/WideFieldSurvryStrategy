@@ -12,6 +12,7 @@ from . import create_survey
 from .native_inputs import check_layout
 from .night_config import build_options, altitude_limits
 from .wf_cadence import load_cadence
+from .wf_selection import observable_fields
 
 
 def main():
@@ -27,10 +28,15 @@ def main():
     if profile["programs"]["WF"].get("cadence_nights"):
         events, _ = history._load(profile, targets, Path(profile["_root"]) / profile["exposures"],
                                   night - timedelta(days=1))
+    eligible = observable_fields(profile, targets, datetime.fromisoformat(settings["start"]),
+                                 datetime.fromisoformat(settings["end"]), settings["constraints"]) if (
+        profile["programs"]["WF"].get("cadence_nights")) else None
     options = build_options(profile, night, wf_bands=settings["wf_bands"], dh_bands=settings["dh_bands"],
                             overrides=settings["overrides"], explicit_temp_ids=settings.get("explicit_temp_ids", []),
-                            targets=targets, history_events=events)
+                            targets=targets, history_events=events, eligible_fields=eligible)
     cadence = load_cadence(profile, targets, night, balance=options.get("wf_balance"), history_events=events)
+    if cadence is not None and settings.get("monthly_visit_guard") and options.get("wf_balance"):
+        cadence.enable_monthly_guard(options["wf_balance"])
     for program in ("EX", "WF", "temp"):
         options[f"{program.lower()}_alt_limits"] = altitude_limits(profile, program, settings["constraints"])
     # The native clock receives local CST strings. The CLI accepts offset-aware ISO times.
@@ -42,6 +48,8 @@ def main():
     survey = create_survey(data, night=night.isoformat(), site=config.telescope_site(profile),
                            start_time=opening.isoformat(sep=" "), end_time=closing.isoformat(sep=" "), wf_cadence=cadence,
                            reserved_gaps={int(k): v for k, v in settings["reserved_gaps"].items()}, **options)
+    survey.sequence.pair_retry_margin = settings.get("pair_retry_margin", 0)
+    meta["pair_retry_margin"] = survey.sequence.pair_retry_margin
     if cadence is not None:
         meta["wf_cadence"] = cadence.report(survey.wf_filters)
     if "wf_balance" in options:

@@ -35,11 +35,21 @@ def _accepted_visits(profile, targets, events, members, bands, outgoing, last):
     return distinct
 
 
-def rolling_balance(profile, night, policy, requested, selection_source, *, targets=None, history_events=None):
+def monthly_constraint_mode(policy):
+    """Explicit modes win; legacy guard booleans remain compatible."""
+    mode = policy.get("monthly_constraint_mode")
+    if mode is None:
+        mode = ("hard" if policy["monthly_gap_guard"] else "soft") if "monthly_gap_guard" in policy else "soft"
+    if mode not in ("hard", "soft"):
+        raise ValueError("wf_balance monthly_constraint_mode must be hard or soft")
+    return mode
+
+
+def rolling_balance(profile, night, policy, requested, selection_source, *, targets=None, history_events=None, eligible_fields=None):
     """Select by distinct accepted field-nights; group matrices still rank science groups."""
     fields = {"bands", "bands_per_night", "window_nights"}
-    if not isinstance(policy, dict) or set(policy) != fields:
-        raise ValueError(f"wf_balance requires exactly {sorted(fields)}")
+    if not isinstance(policy, dict) or not fields <= set(policy) or set(policy) - fields - {"recent_weight", "monthly_gap_guard", "same_night_pair_bands", "nightly_balance", "monthly_constraint_mode"}:
+        raise ValueError(f"wf_balance requires {sorted(fields)}")
     bands = policy["bands"]
     allowed = profile["programs"]["WF"]["bands"]
     if (not isinstance(bands, list) or not bands or any(b not in allowed for b in bands)
@@ -51,6 +61,18 @@ def rolling_balance(profile, night, policy, requested, selection_source, *, targ
     if type(window) is not int or not 1 <= window < night.toordinal():
         raise ValueError("wf_balance window_nights must be a positive integer within the calendar")
 
+    if type(policy.get("monthly_gap_guard", True)) is not bool:
+        raise ValueError("wf_balance monthly_gap_guard must be true or false")
+    if type(policy.get("nightly_balance", True)) is not bool:
+        raise ValueError("wf_balance nightly_balance must be true or false")
+    mode = monthly_constraint_mode(policy)
+    pair = policy.get("same_night_pair_bands", [])
+    if (not isinstance(pair, list) or len(pair) not in (0, 2) or len(set(pair)) != len(pair)
+            or any(b not in bands for b in pair)):
+        raise ValueError("wf_balance same_night_pair_bands must be empty or two distinct bands in the pool")
+    weight = policy.get("recent_weight", 0.75)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 <= weight <= 1:
+        raise ValueError("wf_balance recent_weight must be between zero and one")
     root = Path(profile["_root"])
     grid = _grid(profile, "WF")
     members = _group_members(root, grid)
@@ -96,11 +118,27 @@ def rolling_balance(profile, night, policy, requested, selection_source, *, targ
     retained["accepted_field_nights_by_band"] = {b: retained_counts[b] for b in bands}
     # With one night in the window every retained total is zero. Stable sorting preserves the policy order.
     selected = sorted(bands, key=retained["accepted_field_nights_by_band"].get)[:count] if requested is None else list(requested)
-    return dict(window_nights=window, window_start=first.isoformat(), window_end=night.isoformat(),
+    recent = None
+    limits = profile["programs"]["WF"].get("cadence_nights")
+    if limits:
+        from .wf_selection import recent_demand
+        if targets is None:
+            _, targets = config.load(profile["_profile_path"])
+        active = {str(t["field_id"]) for t in targets if t["program"] == "WF"
+                  and t.get("grid") == profile["programs"]["WF"]["grid"] and t.get("active", True)}
+        eligible = active if eligible_fields is None else active.intersection(map(str, eligible_fields))
+        all_visits = _accepted_visits(profile, targets, history_events, members, bands, date.min, last)
+        recent = recent_demand(all_visits, eligible, bands, night, limits,
+                               retained["accepted_field_nights_by_band"], weight)
+        recent["visibility_screened"] = eligible_fields is not None
+        if requested is None:
+            selected = recent["ranked_bands"][:count]
+    return dict(monthly_constraint_mode=mode, nightly_balance_enabled=policy.get("nightly_balance", True), recent_revisit=recent, same_night_pair_bands=pair, window_nights=window, window_start=first.isoformat(), window_end=night.isoformat(),
                 history_through=last.isoformat(), **retained,
                 previous_window=dict(window_start=outgoing.isoformat(), window_end=last.isoformat(), **previous),
-                bands=bands, bands_per_night=count, selected_bands=selected, selection_source=selection_source,
-                selection_metric="accepted_field_nights_by_band",
+                bands=bands, bands_per_night=count, selected_bands=selected,
+                selection_source="revisit_and_monthly_history" if recent and requested is None else selection_source,
+                selection_metric="recent_revisit_and_monthly_balance" if recent else "accepted_field_nights_by_band",
                 visit_unit="One accepted WF visit per active grid field, filter and local observing night.",
                 group_version=grid["group_version"], field_count=field_count,
                 coverage_unit="Sum of nightly group coverage fractions capped at one per group and band per night. "
@@ -137,6 +175,21 @@ def add_balance_projection(profile, night_plan, periods):
             if band in planned_fields:
                 planned_fields[band].add(match[1])
 
+    if balance.get("recent_revisit"):
+        night = date.fromisoformat(night_plan["night"])
+        from .wf_selection import project_revisit
+        _, targets = config.load(profile["_profile_path"])
+        visits = _accepted_visits(profile, targets, None, members, bands, date.min, night-timedelta(days=1))
+        recent = balance["recent_revisit"]
+        active = {str(t["field_id"]) for t in targets if t["program"] == "WF"
+                  and t.get("grid") == profile["programs"]["WF"]["grid"] and t.get("active", True)}
+        balance["revisit_projection"] = dict(
+            assumption="All scheduled ordinary WF exposures pass quality checks; history is unchanged.",
+            cadence_nights=recent["cadence_nights"],
+            observable=project_revisit(visits, recent["eligible_field_ids"], bands, night,
+                                      recent["cadence_nights"], planned_fields),
+            all_active=project_revisit(visits, active, bands, night, recent["cadence_nights"], planned_fields))
+
     def summarize(counts):
         totals = dict.fromkeys(bands, 0.0)
         ranges = []
@@ -163,3 +216,12 @@ def add_balance_projection(profile, night_plan, periods):
             bands=bands, retained_fields=len(before), if_all_accepted_fields=len(after),
             newly_completed_fields=len(after - before), newly_completed_field_ids=sorted(after - before),
         )
+
+    pair = balance.get("same_night_pair_bands", [])
+    if len(pair) == 2:
+        shared = planned_fields[pair[0]] & planned_fields[pair[1]]
+        union = planned_fields[pair[0]] | planned_fields[pair[1]]
+        balance["projection"]["same_night_pairing"] = dict(
+            bands=pair, shared_fields=len(shared), shared_field_ids=sorted(shared),
+            union_fields=len(union), field_fraction=len(shared)/len(union) if union else 0,
+            unit="Distinct ordinary WF field IDs scheduled in both filters this night, not sky area.")

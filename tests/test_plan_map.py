@@ -73,6 +73,54 @@ class PlanMapTests(unittest.TestCase):
             np.testing.assert_allclose(h.get_paths()[0].vertices, path.vertices)
             np.testing.assert_allclose(h.get_offsets(), np.deg2rad([[-120, -10]]))
 
+    def test_filter_key_matches_exposure_blocks_and_is_stable_across_periods(self):
+        import numpy as np
+        from matplotlib.colors import to_rgba
+        from matplotlib.figure import Figure
+        from unittest.mock import patch
+
+        rows = [dict(commanded_ra_deg=30, commanded_dec_deg=10, program="WF", band=b)
+                for b in ("u", "g", "u")]
+        draft = dict(project="WFST", night="2026-12-05", status="Trial",
+                     start_utc="2026-12-05T12:00:00Z", end_utc="2026-12-05T13:00:00Z")
+        profile = {"timezone": "UTC", "daily_plot_reference": "builtin:wfst"}
+        for exposures in (rows, rows[1:2]):
+            with patch.object(Figure, "savefig", autospec=True) as save:
+                render_daily_plan("test.png", dict(draft, exposures=exposures), profile)
+            fig = save.call_args.args[0]
+            filters, programs = fig.legends
+            labels = [label.get_text() for label in filters.get_texts()]
+            self.assertEqual(labels, ["u (2)", "g (1)"] if len(exposures) > 1 else ["g (1)"])
+            self.assertEqual(programs.get_texts()[0].get_text(), f"WF ({len(exposures)})")
+            centers = [c for c in fig.axes[0].collections if c.get_zorder() == 5]
+            sequence = ["u", "u", "g"] if len(exposures) > 1 else ["g"]
+            self.assertEqual(len(centers), len(sequence))
+            for artist, band in zip(centers, sequence):
+                np.testing.assert_allclose(artist.get_facecolors()[0], to_rgba({"g": "limegreen", "u": "dodgerblue"}[band], alpha=0.75))
+            if len(centers) > 1:
+                self.assertEqual(centers[0].get_edgecolors()[0, 3], 1.0)
+            for left, right in zip(centers, centers[1:]):
+                a = left.get_paths()[0].get_extents()
+                b = right.get_paths()[0].get_extents()
+                self.assertAlmostEqual(a.width, b.width)
+                self.assertAlmostEqual(a.xmax, b.xmin)
+
+    def test_detail_sheets_count_each_exposure_at_its_commanded_center(self):
+        from wfst_strategy.pointing_atlas import _collect
+
+        def visit(ra, band):
+            return dict(ra_deg=ra, dec_deg=30, object_name="M31", program="EX.M31", band=band)
+        periods = [dict(kind="EX", rows=[visit(0, "u"), visit(360, "u"), visit(0, "g")]),
+                   dict(kind="EX", rows=[visit(1, "r")])]
+        for n in range(2, 19):
+            periods[1]["rows"].append(visit(n, "r"))
+        pages = list(_collect(periods))
+        self.assertTrue(all(len(page) <= 14 for _, page in pages))
+        centers = {point["ra"]: point["bands"] for _, page in pages for point in page}
+        self.assertEqual(len(centers), 19)
+        self.assertEqual(centers[0], {"u": 2, "g": 1})
+        self.assertEqual(sum(sum(b.values()) for b in centers.values()), 21)
+
     def test_reference_draws_repeats_and_both_modes_write_png(self):
         import numpy as np
         from matplotlib.figure import Figure

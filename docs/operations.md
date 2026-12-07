@@ -32,14 +32,18 @@ The duplicate exposure for A counts once. B's rejected exposure contributes zero
 
 ### Update observing history
 
-Supply the original observing file and the telescope profile. Run this example from the WFST data repository root.
+Each telescope keeps its original night files under `raw/nightly/` beside its `project.json`. For a new delivery, pass the original file to `logs update` from wherever it arrived and the importer archives it. If the file is already in `raw/nightly/`, pass that exact path. The CLI processes a selected file when invoked. Run this example from any directory with Strategy installed.
 
 ```sh
-python -m wfst_strategy --profile wfst/project.json logs update /path/to/WFST_261202.xlsx
-python -m wfst_strategy --profile wfst/project.json report --since 2026-12-02 --as-of 2026-12-02
+telescope=/path/to/wfst
+profile="$telescope/project.json"
+python -m wfst_strategy --profile "$profile" logs update "$telescope/raw/nightly/WFST_261202.xlsx"
+python -m wfst_strategy --profile "$profile" report --since 2026-12-02 --as-of 2026-12-02
 ```
 
-The full WFST profile accepts `WFST_261202.xlsx`, `WFST_261202.csv`, or `WFST_261202.txt` for the local observing night of December 2. Supply one of these files in its original format. The adapter checks the local observing night against exposure times, including observations taken after midnight. Inspect the matched, accepted, rejected, pending and skipped counts. Repeating the import counts each exposure once. To correct an archived file or switch the authoritative format for that night, supply the revised source with `--replace`. The nightly audit identifies the selected source.
+The full WFST profile accepts `WFST_261202.xlsx`, `WFST_261202.csv`, or `WFST_261202.txt` for the local observing night of December 2. Supply one of these files in its original format. The adapter checks the local observing night against exposure times, including observations taken after midnight. Inspect the matched, accepted, rejected, pending and skipped counts. Repeating the import counts each exposure once. For an authorized correction, pass the replacement from its delivery location with `--replace` so the importer can compare it with the archived original. Use the same flag when deliberately switching the selected format for that night.
+
+For WFST, check the returned `night` and `status` (`updated` or `unchanged`) and that night's row in `logs/nightly_import.csv`. The refreshed `logs/exposures.csv` contains matched science exposures and their quality decisions. The next night's WF revisit and 30-night filter balance use accepted visits. The wider `logs/observations.csv` includes coordinate-bearing records such as focus exposures and unmatched targets. The per-band group tables in `logs/groups/<group_version>/sci_summary_<band>.csv` summarize group coverage before quality cuts. Use the updated profile for the next report or schedule. If a night log is still outstanding, state which history is available when describing the plan.
 
 #### Configure an observatory's log reader
 

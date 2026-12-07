@@ -18,6 +18,7 @@ from . import config
 from .history import observing_night
 from .location import earth_location
 from .plot_daily_plan import render_daily_plan
+from .pointing_atlas import write_pointing_atlas
 from .plot_native_night import native_pointing, native_program, native_program_names
 from .publish_periods import COLUMNS, _iso, _read_csv, _utc_from_jd, native_exposure_matches
 
@@ -294,6 +295,7 @@ def write_trial(directory, night, profile, loaded, result, *, reports=None, plot
         original = loaded["original_periods"]
         source_interval = original[0]["rows"][0]["start"], original[-1]["rows"][-1]["end"]
         _plot(stage / f"{tag}_daily_update.png", periods, str(night), profile, empty_interval=source_interval, status=plot_status)
+        write_pointing_atlas(stage / f"{tag}_pointing_detail.pdf", periods, night, profile, status=plot_status)
         for name, value in reports.items():
             (stage / name).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                                       encoding="utf-8")

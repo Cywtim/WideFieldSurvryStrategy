@@ -59,3 +59,15 @@ class BalanceProjectionTests(unittest.TestCase):
         periods = [{"kind": "WF", "rows": [{"program": "WF", "object_name": "WF31sci", "band": "u"}]}]
         with self.assertRaisesRegex(ValueError, "active group layout"):
             add_balance_projection(self.profile, self.plan, periods)
+
+    def test_pairing_credits_same_night_distinct_science_fields_only(self):
+        self.balance['same_night_pair_bands']=['u','g']
+        rows=[{'program':'WF','object_name':'WF11sci','band':'u'},
+              {'program':'WF','object_name':'WF11sci-1','band':'g'},
+              {'program':'WF','object_name':'WF21sci','band':'u'},
+              {'program':'temp','object_name':'WF21sci','band':'g'}]
+        add_balance_projection(self.profile,self.plan,[{'kind':'WF','rows':rows+rows[:1]}])
+        pairing=self.balance['projection']['same_night_pairing']
+        self.assertEqual(pairing['shared_fields'],1)
+        self.assertEqual(pairing['shared_field_ids'],['11'])
+        self.assertEqual(pairing['union_fields'],2)

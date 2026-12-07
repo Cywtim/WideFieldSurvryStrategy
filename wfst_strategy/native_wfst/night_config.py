@@ -165,7 +165,7 @@ def _recurring_options(profile, recipe, night, wf_bands, explicit_ids):
 
 
 def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=None, explicit_temp_ids=(),
-                  targets=None, history_events=None):
+                  targets=None, history_events=None, eligible_fields=None):
     """Build native science settings. Explicit band lists take precedence over the nightly recipe.
 
     Overrides may supply wf_bands, dh_bands, wf_balance, recurring_programs, excluded_dh_groups or
@@ -198,7 +198,7 @@ def build_options(profile, night, *, wf_bands=None, dh_bands=None, overrides=Non
         elif "wf_bands" in overrides:
             requested, source = _bands(overrides["wf_bands"], "WF", profile), "nightly_recipe"
         options["wf_balance"] = rolling_balance(profile, night, recipe["wf_balance"], requested, source,
-                                                targets=targets, history_events=history_events)
+                                                targets=targets, history_events=history_events, eligible_fields=eligible_fields)
         wide = options["wf_balance"]["selected_bands"]
     deep = _bands(dh_bands if dh_bands is not None else recipe["dh_bands"], "DH", profile)
 
