@@ -61,7 +61,7 @@ class PeriodIOTests(unittest.TestCase):
         result = dict(periods=[dict(id="new", kind="temp", rows=[temp]), dict(period, rows=[later])])
         with patch("wfst_strategy.period_io.render_daily_plan",
                    side_effect=lambda path, draft, profile: path.write_bytes(b"plot")) as render:
-            out = write_trial(self.root / "obs/trials/EP", self.night, self.profile, loaded, result,
+            out = write_trial(self.root / "trials/EP", self.night, self.profile, loaded, result,
                               reports={"comparison.json": {"baseline": 3}})
         maps = {call.args[0].name: [e["program"] for e in call.args[1]["exposures"]]
                 for call in render.call_args_list}

@@ -92,7 +92,7 @@ class PeriodPlanCliTests(unittest.TestCase):
         self.populate(include_ep=True)
         self.register()
         original = {p.name: p.read_bytes() for p in self.obs.iterdir()}
-        out = self.project / "obs/trials/EP"
+        out = self.project / "trials/EP"
         self.plan(out, "--period-dir", self.obs)
         report = json.loads((out / "comparison.json").read_text())
         self.assertEqual(report["unplaced"], [])

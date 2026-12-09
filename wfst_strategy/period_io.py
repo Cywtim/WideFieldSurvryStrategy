@@ -165,8 +165,8 @@ def _trial_destination(directory, source, obs):
     obs = obs.resolve()
     if directory == source or source in directory.parents or directory in source.parents:
         raise ValueError("Choose a separate trial directory outside the input schedule")
-    if directory == obs or (obs in directory.parents and re.fullmatch(r"\d{6}", directory.relative_to(obs).parts[0])):
-        raise ValueError("Choose a trial directory outside the official observing-night directories")
+    if directory == obs or obs in directory.parents:
+        raise ValueError("Choose a trial directory outside the official obs tree; use the telescope trials directory")
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise ValueError(f"Trial directory is not empty: {directory}")
     return directory

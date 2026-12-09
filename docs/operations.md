@@ -2,6 +2,14 @@
 
 Run the commands below from the repository root after installing all dependencies and activating the virtual environment. [Installation instructions](../README.md)
 
+## Select the Data project and output layout
+
+Install Strategy in the active Python environment and pass the chosen Data `project.json` with `--profile`. Its location defines the telescope root. Relative profile paths resolve from that root; relative CLI output paths resolve from the working directory. The repositories can have independent names and locations.
+
+Use `raw/nightly/` for delivered originals and `logs/` for imported observations. Official plans use `obs/YYMMDD/`, with the merged CSV/PNG, numbered period files, `index.csv` and `rotation.json` together. Trial plans use `trials/<run>/` or an explicitly selected external location. New trial output inside `obs/` is rejected. The former `obs/trials/` directories have been consolidated in Data; their original bytes were retained. Only earlier dated official rotation snapshots participate in subsequent planning.
+
+Data's `archive/legacy-obs/` holds superseded output, and `trials/archive/temp-editor/` holds the old dated editor export. Neither is an operational input. `survey-editor.html` beside the profile is the current editor entry. Keep configured `logs/legacy/` and `raw/grid/archived-dw2/` inputs: their historical names do not imply that the selected profile has stopped using them.
+
 ## Check the counts and sky map
 
 ```sh

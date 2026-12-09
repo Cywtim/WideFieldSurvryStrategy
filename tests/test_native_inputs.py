@@ -56,6 +56,8 @@ class NativeInputsTest(unittest.TestCase):
     def test_reads_prior_calendar_nights_and_approved_state_only(self):
         self.snap("obs/261203/rotation.json", "2026-12-03", "wf", {"7": "261203"})
         self.snap("obs/261204/rotation.json", "2026-12-04", "wf", {"8": "261204"})
+        self.snap("trials/261203/rotation.json", "2026-12-03", "wf", {"10": "261203"})
+        # Legacy trial layouts must also stay excluded from official rotation.
         self.snap("obs/trials/261203/rotation.json", "2026-12-03", "wf", {"9": "261203"})
         prepare_inputs(self.profile, date(2026, 12, 4), self.scratch)
         matrix = self.scratch / "sci_list/sci_summary_u.csv"
