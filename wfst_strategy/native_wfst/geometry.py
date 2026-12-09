@@ -1,5 +1,8 @@
 """WFST geometry, telescope-command coordinates, dithers and period maps."""
 
+from ..dither import legacy_ra_position
+from ..dither_policy import normalize_wf_dither, shifted_radians
+
 import os
 import re
 import numpy as np
@@ -15,6 +18,7 @@ from astropy.time import Time, TimeDelta
 class Geometry:
     def __init__(self, runtime):
         self.runtime = runtime
+        self.wf_dither = normalize_wf_dither()
 
     def wide_command_mask(self, commands, groups, limits, period):
         """Check emitted wide-field coordinates in ICRS after dithering and snake ordering."""
@@ -85,8 +89,12 @@ class Geometry:
                 ra_sci = Angle(f"{sci['2'].values[0]}h").radian
                 dec_sci = Angle(f"{sci['3'].values[0]}d").radian
                 w_fov = self.find_ra_width(ra_sci, dec_sci)[0]
-                ra_sci2 = ra_sci + w_fov * 1 / 3 * (1 + 0.02)
-                p_ref = SkyCoord(ra=ra_sci2 * u.rad, dec=dec_sci * u.rad)
+                name = str(sci["0"].values[0])
+                if re.fullmatch(r"WF\d+sci", name):
+                    ra_shifted, dec_shifted = shifted_radians(ra_sci, dec_sci, w_fov, self.wf_dither)
+                    p_ref = SkyCoord(ra=ra_shifted * u.rad, dec=dec_shifted * u.rad)
+                else:
+                    p_ref = legacy_ra_position(ra_sci, dec_sci, w_fov, flag)
                 index = new_ref.index[new_ref["1"] == sci["1"].values[0]].tolist()[0]
                 new_ref.at[index, "2"] = p_ref.to_string("hmsdms").split()[0]
                 new_ref.at[index, "3"] = p_ref.to_string("hmsdms").split()[1]

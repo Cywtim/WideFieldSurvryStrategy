@@ -108,6 +108,9 @@ def load(path):
         if not isinstance(profile[key], str) or not profile[key].strip():
             raise ValueError(f"Missing {key}")
     ZoneInfo(profile["timezone"])
+    from .dither_policy import normalize_wf_dither, wf_dither_policies
+    normalize_wf_dither(profile.get("wf_dither"))
+    wf_dither_policies(profile)
     nightly_filename_rule(profile)
     profile["night_boundary_hour"] = numeric(profile.get("night_boundary_hour", 12), "night boundary hour", 0, 23, integer=True)
     if "night_sun_altitude_deg" in profile:

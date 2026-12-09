@@ -98,3 +98,7 @@ Activate the same environment and start DSH from the repository root. Try this r
 | [docs/operations.md](docs/operations.md) | Configure a survey, import logs or grids, manage temporary requests, and generate and review a nightly schedule |
 | [wfst_strategy](wfst_strategy/) | Python modules for statistics, sky maps, scheduling, site coordinates, the Moon, and dithering |
 | [tests](tests/) | Regression tests. After installing the full dependencies, run `python -m unittest discover -s tests -v`. |
+
+## Dither design and evaluation
+
+The shared dither modules support WFST detector geometry, periodic coverage maps and depth histograms, reproducible pattern searches, local sky-offset export and native command audits. The current two-phase nightly policy remains the default. See the [dither workflow](skills/survey-strategy/references/dithering.md) and [example patterns](examples/dither/). Research results do not automatically alter an observing list.

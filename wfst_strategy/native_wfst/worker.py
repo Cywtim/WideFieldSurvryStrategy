@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import config, history
+from ..dither_policy import normalize_wf_dither
 from . import create_survey
 from .native_inputs import check_layout
 from .night_config import build_options, altitude_limits
@@ -48,6 +49,8 @@ def main():
     survey = create_survey(data, night=night.isoformat(), site=config.telescope_site(profile),
                            start_time=opening.isoformat(sep=" "), end_time=closing.isoformat(sep=" "), wf_cadence=cadence,
                            reserved_gaps={int(k): v for k, v in settings["reserved_gaps"].items()}, **options)
+    survey.geometry.wf_dither = normalize_wf_dither(profile.get("wf_dither"))
+    meta["wf_dither"] = survey.geometry.wf_dither.copy()
     survey.sequence.pair_retry_margin = settings.get("pair_retry_margin", 0)
     meta["pair_retry_margin"] = survey.sequence.pair_retry_margin
     if cadence is not None:

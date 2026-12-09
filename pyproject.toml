@@ -11,6 +11,7 @@ dynamic = ["version", "optional-dependencies"]
 
 [project.scripts]
 survey-strategy = "wfst_strategy.__main__:main"
+survey-dither = "wfst_strategy.dither_cli:main"
 
 [tool.setuptools]
 packages = ["wfst_strategy", "wfst_strategy.native_wfst"]

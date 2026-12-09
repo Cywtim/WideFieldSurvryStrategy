@@ -1,5 +1,7 @@
 """Convert scheduled groups and independent pointings into shutter sequences."""
 
+from ..dither import legacy_phase
+
 import os
 import re
 from itertools import groupby
@@ -153,7 +155,7 @@ class SequenceWriter:
             if chosen_dither is None:
                 history = pd.read_csv(f"{log_folder}/sci_summary_{band}.csv")
                 count = int(history[history["group"] == group].iloc[:, 1:].sum(axis=1).iloc[0])
-                chosen_dither = "d" if count % 2 == 0 else "no_d"
+                chosen_dither = legacy_phase(count)
             _, illuminated = self.geometry.get_moon_phase(time_now)
             self._retry_band_active = band
             added, time_now = self._science_tiles(
@@ -532,7 +534,7 @@ class SequenceWriter:
                 log_file = f"{sci_log_folder}/sci_summary_{filter_id}.csv"
                 df_log = pd.read_csv(log_file)
                 sum_log = int(df_log[df_log["group"] == id_now].iloc[:, 1:].sum(axis=1).iloc[0])
-                sci_dither_id = "d" if sum_log % 2 == 0 else "no_d"
+                sci_dither_id = legacy_phase(sum_log)
             else:
                 sci_dither_id = sci_dither
             mp, mr = self.geometry.get_moon_phase(time_now)
@@ -866,10 +868,7 @@ class SequenceWriter:
                     df_log = pd.read_csv(log_file)
                     sum_log = df_log[df_log["group"] == id_now].iloc[:, 1:].sum(axis=1)
                     sum_log = int(sum_log.iloc[0])
-                    if sum_log % 2 == 0:
-                        sci_dither_id = "d"
-                    else:
-                        sci_dither_id = "no_d"
+                    sci_dither_id = legacy_phase(sum_log)
                 else:
                     sci_dither_id = sci_dither
                 obs_seq_id = []
