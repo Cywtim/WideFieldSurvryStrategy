@@ -44,6 +44,8 @@ The monthly range imposes no per-exposure veto or final cap in soft mode. Histor
 
 An explicit **hard** mode retains the historical monthly cap and its ranking. An explicit mode overrides the legacy `monthly_gap_guard` flag. Without an explicit mode, legacy `true` selects hard mode and `false` selects soft mode; with neither setting, the default is soft. [Mode semantics and bounds](utilities.md#monthly-balance-modes)
 
+For a group near the altitude ceiling with a gap in all WF bands, compare one-band candidates with `review-single-pass`. [Single-band recovery review and scheduler integration](../../../docs/wf-single-pass.md)
+
 ## Pairing and repeated filter passes
 
 When both configured paired filters are selected, the planner reserves time for both passes and can retry the earlier filter after the later pass. In soft mode, the retry only adds to the less-observed paired filter and stops at equality. It rechecks retained commanded visits, cooldown, time and visibility. The retry contains ordinary WF science; EX and temp recipes are handled separately.

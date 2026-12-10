@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 from .extra_visibility import ExtraVisibility
 from .geometry import Geometry
 from .sequence import SequenceWriter
+from .single_pass import deferred_pass_fits
 from .time_reference import terrestrial_time
 
 RA_RANGE = None
@@ -651,17 +652,9 @@ class AutoSurvey:
             if not alt > up_now:
                 continue
             prof = self._group_window_profile(g, start_time, end_time)
-            if prof["now_ok"]:
-                continue
-            if prof["usable_min"] <= 0:
-                continue
             fields_per_pass = getattr(self, "wf_pass_size", {}).get(g, len(self.set_2layer.get(g, [])))
-            if fields_per_pass == 0:
-                continue
             T1 = fields_per_pass * (exp + 17) / 60.0
-            if prof["usable_min"] < T1:
-                continue
-            if prof["delay_min"] > float(getattr(self, "lookahead_max_delay", 30)):
+            if not deferred_pass_fits(prof, T1, float(getattr(self, "lookahead_max_delay", 30))):
                 continue
             mab, _moon = self.group_moon_ability(g, start_time)
             rab, _ = self.group_repeatability(g)

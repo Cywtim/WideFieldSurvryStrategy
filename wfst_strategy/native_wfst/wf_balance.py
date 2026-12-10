@@ -147,6 +147,21 @@ def rolling_balance(profile, night, policy, requested, selection_source, *, targ
                 group_coverage=group_coverage)
 
 
+def ordinary_wf_visits(periods):
+    """Yield (field ID, filter) for ordered, ordinary WF commands only."""
+    for period in periods:
+        if period["kind"] == "temp":
+            continue
+        for row in period["rows"]:
+            if row.get("program") != "WF":
+                continue
+            name = row["object_name"]
+            match = re.fullmatch(r"WF(\d+)sci(?:-\d+)?", name)
+            if not match:
+                raise ValueError(f"WF science command {name!r} has no field in the active group layout")
+            yield match[1], row["band"]
+
+
 def add_balance_projection(profile, night_plan, periods):
     """Add final WF science exposure counts and capped rolling coverage to a monthly night plan."""
     balance = night_plan.get("wf_balance")
@@ -159,21 +174,13 @@ def add_balance_projection(profile, night_plan, periods):
     planned = Counter()
     planned_fields = {band: set() for band in bands}
     exposure_counts = dict.fromkeys(bands, 0)
-    for period in periods:
-        if period["kind"] == "temp":
-            continue
-        for row in period["rows"]:
-            if row.get("program") != "WF":
-                continue
-            name = row["object_name"]
-            match = re.fullmatch(r"WF(\d+)sci(?:-\d+)?", name)
-            if not match or match[1] not in members:
-                raise ValueError(f"WF science command {name!r} has no field in the active group layout")
-            band = row["band"]
-            exposure_counts[band] = exposure_counts.get(band, 0) + 1
-            planned[members[match[1]], band] += 1
-            if band in planned_fields:
-                planned_fields[band].add(match[1])
+    for field, band in ordinary_wf_visits(periods):
+        if field not in members:
+            raise ValueError(f"WF science command for field {field} has no field in the active group layout")
+        exposure_counts[band] = exposure_counts.get(band, 0) + 1
+        planned[members[field], band] += 1
+        if band in planned_fields:
+            planned_fields[band].add(field)
 
     if balance.get("recent_revisit"):
         night = date.fromisoformat(night_plan["night"])

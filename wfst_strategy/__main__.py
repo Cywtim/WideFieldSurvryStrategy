@@ -38,6 +38,14 @@ def arguments():
         if command == "map":
             job.add_argument("--band")
         job.add_argument("--output", type=Path, required=(command == "map"))
+    review = sub.add_parser("review-single-pass", help="Compare one-band WF passes for a nominated group and window")
+    review.add_argument("--night", required=True, type=date.fromisoformat)
+    review.add_argument("--start", required=True, type=config.instant, help="Window start with UTC offset")
+    review.add_argument("--end", required=True, type=config.instant, help="Window end with UTC offset")
+    review.add_argument("--group", required=True, help="Group ID on the active WF grid")
+    review.add_argument("--bands", required=True, nargs="+", help="Available WF filters in tie-break order")
+    review.add_argument("--max-fields", type=int, help="Maximum distinct fields to review in one pass")
+    review.add_argument("--baseline", type=Path, help="Indexed schedule for the same observing night")
     native = sub.add_parser("plan-night", help="Generate fresh WFST science periods from grid and observed history")
     native.add_argument("--night", required=True, type=date.fromisoformat, help="Local evening date")
     native.add_argument("--start", type=config.instant, help="Override solar dusk (timestamp with offset)")
@@ -111,6 +119,10 @@ def publish(result, output):
 
 def run(args):
     profile, catalog = config.load(args.profile)
+    if args.command == "review-single-pass":
+        from .native_wfst.single_pass import review_window
+        return publish(review_window(profile, catalog, args.night, args.start, args.end, args.group, args.bands,
+                                     baseline=args.baseline, max_fields=args.max_fields), None)
     if args.command == "temp" and args.action != "list":
         return publish(requests.change(profile, catalog, args), None)
     registered = requests.saved(profile)
